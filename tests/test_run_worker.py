@@ -1510,7 +1510,7 @@ class RunnerUnitTests(unittest.TestCase):
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                     "$ErrorActionPreference = 'Stop'; "
                     "$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User; "
-                    "$acl = Get-Acl -LiteralPath $env:MOCK_PROMPT_DIR; "
+                    "$acl = [System.IO.Directory]::GetAccessControl($env:MOCK_PROMPT_DIR); "
                     "$rules = $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]); "
                     "if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($sid.GetType()) -ne $sid "
                     "-or $rules.Count -ne 1 -or $rules[0].IdentityReference -ne $sid) { throw $acl.Sddl }",
