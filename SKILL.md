@@ -34,6 +34,7 @@ The runner streams commentary, changed files, test cues, and 40-second heartbeat
 
 - **Direct background process ownership**: launch each worker as its **own** native background tool call (e.g., Bash `run_in_background: true`). **Never** detach via subshell `(&)` + `while sleep` polling, and do **not** multiplex multiple concurrent workers via `&` + `wait` inside one shell script (which scrambles their live progress streams together).
 - On exit `0`, read the exact report path printed in the summary. On failure, inspect the printed `stderr.log` path and the adjacent `events.jsonl`.
+- If an isolated run fails with an auth, connection, or custom-provider error, retry with `--include-user-config`.
 
 ### Execute Task
 ```bash

@@ -27,6 +27,11 @@ import unicodedata
 import uuid
 from ctypes import wintypes
 
+try:
+    import tomllib
+except ImportError:  # Python 3.9–3.10
+    tomllib = None
+
 TEST_BUILD_RE = re.compile(
     r"\b(vitest|jest|pytest|unittest|ctest|cargo\s+(?:test|check|clippy|build)|go\s+test|"
     r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|check|lint|typecheck)|"
@@ -78,6 +83,20 @@ KIMI_PROMPT_FILE_THRESHOLD = 4_000 if WINDOWS else 96_000
 DEVIN_POLL_INTERVAL = 1.0
 THINK_INTERVAL = 12.0
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
+ISOLATED_BACKENDS = ("codex", "claude", "qoder")
+AUTH_CONNECTION_RE = re.compile(
+    r"\b(?:401|403)\b|unauthorized|authentication|api key|not logged in|reconnecting|"
+    r"connection|timed out|timeout|econnrefused|proxy|provider|base_url",
+    re.IGNORECASE,
+)
+CODEX_PROVIDER_KEYS = ("model_provider", "openai_base_url")
+TOML_SINGLE_LINE_STRING = r'"(?:[^"\\\n]|\\[^\n])*"' r"|'[^'\n]*'"
+TOML_VALUE_TOKEN_RE = re.compile(
+    r'"""(?:[^"\\]|\\[\s\S]|"(?!""))*"{3,5}'
+    r"|'''[\s\S]*?'{3,5}"
+    rf"|{TOML_SINGLE_LINE_STRING}|#[^\n]*|[\[\]{{}}\n\"']"
+)
+TOML_STRING_VALUE_RE = re.compile(rf"({TOML_SINGLE_LINE_STRING})[ \t]*(?:#.*)?")
 
 
 def fmt_elapsed(t0: float) -> str:
@@ -451,10 +470,12 @@ class UI:
             self.status(icon, clean_msg)
         self.last_sub = (icon, clean_msg)
 
-    def status(self, icon: str, msg: str) -> None:
+    def status(self, icon: str, msg: str, *, wrap: bool = True) -> None:
         if self.has_body:
             safe_print(TIMELINE_RAIL)
-        self.last_print = safe_print(format_timeline_block(icon, msg, self.elapsed()))
+        elapsed = self.elapsed()
+        line = format_timeline_block(icon, msg, elapsed) if wrap else f"{elapsed} │ {icon} {msg}"
+        self.last_print = safe_print(line)
         self.has_body = True
         self.last_sub = None
 
@@ -542,6 +563,8 @@ class Ctx:
         self.is_review = is_review
         self.fixed_review_target = fixed_review_target
         self.prompt = ""
+        self.include_user_config = bool(args.include_user_config)
+        self.auth_or_connection_error = False
         self.missing_bin = False
         self.canceled = False
         self.cancel_sig = int(signal.SIGTERM)
@@ -1137,7 +1160,11 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     stage.unlink(missing_ok=True)
 
     cmd = [resolve_bin("codex"), "exec", "-C", ctx.repo]
-    if not a.include_user_config:
+    auto_provider = detect_codex_provider() if a.include_user_config is None else ""
+    if auto_provider:
+        ctx.include_user_config = True
+        ui.status("ℹ️", f"检测到自定义 Codex provider ({auto_provider})，已自动保留用户配置", wrap=False)
+    if not ctx.include_user_config:
         cmd.append("--ignore-user-config")
     cmd.append("--dangerously-bypass-approvals-and-sandbox")
     if a.skip_git_repo_check:
@@ -1150,7 +1177,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         "-c", f"model_reasoning_effort={ctx.effort}",
         "-c", f"service_tier={a.tier}",
     ])
-    if a.thinking != "off":
+    if auto_provider or a.thinking != "off":
         cmd.extend(["-c", "model_reasoning_summary=concise"])
     if not ctx.is_review:
         cmd.extend(["-c", f"developer_instructions={PROGRESS_HINT}"])
@@ -1257,10 +1284,13 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 emsg = err.get("message") or json.dumps(err, ensure_ascii=False)
             else:
                 emsg = ev.get("message") or err or str(ev)
-            ui.status("⚠️", f"错误: {str(emsg)[:160]}")
+            detail = str(emsg)
+            ctx.auth_or_connection_error |= bool(AUTH_CONNECTION_RE.search(detail))
+            ui.status("⚠️", f"错误: {detail[:160]}")
         elif etype == "error":
-            emsg = ev.get("message") or str(ev)
-            ui.status("⚠️", f"重试/提示: {str(emsg)[:160]}")
+            detail = str(ev.get("message") or ev)
+            ctx.auth_or_connection_error |= bool(AUTH_CONNECTION_RE.search(detail))
+            ui.status("⚠️", f"重试/提示: {detail[:160]}")
 
     def heartbeat() -> None:
         ui.heartbeat(a.heartbeat, st["steps"])
@@ -1313,7 +1343,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             "--output-format", "stream-json", "-m", ctx.model,
             "--reasoning-effort", ctx.effort, "--append-system-prompt", PROGRESS_HINT,
         ]
-    if not a.include_user_config:
+    if not ctx.include_user_config:
         cmd.extend(["--strict-mcp-config", "--setting-sources", "project,local"])
 
     fallback_sid = ""
@@ -1431,6 +1461,8 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             if ev.get("is_error"):
                 st["is_error"] = True
                 detail = str(ev.get("subtype") or ev.get("result") or "unknown error")
+                summary = f"{detail}\n{ev.get('result', '')}\n{ev.get('errors', '')}"
+                ctx.auth_or_connection_error |= bool(AUTH_CONNECTION_RE.search(summary))
                 ui.status("⚠️", f"{ctx.title} 错误: {detail[:160]}")
 
     feed = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n".encode("utf-8")
@@ -1845,7 +1877,11 @@ def build_parser() -> argparse.ArgumentParser:
     target.add_argument("--commit", default="", help="Codex: review a specific commit SHA (implies --review)")
     target.add_argument("--uncommitted", action="store_true", help="Codex: review uncommitted changes (implies --review)")
     ap.add_argument("--skip-git-repo-check", action="store_true", help="Codex: allow running outside a Git repository")
-    ap.add_argument("--include-user-config", action="store_true", help="Keep global user config/MCPs instead of isolated defaults")
+    user_config = ap.add_mutually_exclusive_group()
+    user_config.add_argument("--include-user-config", action="store_true", default=None,
+                             help="Keep global user config and MCPs")
+    user_config.add_argument("--ignore-user-config", dest="include_user_config", action="store_false",
+                             help="Force isolated mode and skip Codex provider detection")
     ap.add_argument("--ephemeral", "--no-session-persistence", dest="ephemeral", action="store_true",
                     help="Do not persist the session (codex/claude/qoder only; never with --resume/--fork)")
     ap.add_argument("--thinking", choices=("auto", "on", "off"), default="auto",
@@ -1918,7 +1954,26 @@ def read_stdin_nonblocking() -> str:
     return decode(b"", final=True)
 
 
-def check_allowed_backend(ap: argparse.ArgumentParser, backend: str) -> None:
+def load_local_config(ap: argparse.ArgumentParser) -> tuple[pathlib.Path | None, dict]:
+    cfg_raw = os.environ.get("AGENT_WORKER_CONFIG")
+    if cfg_raw == "":
+        return None, {}
+    cfg_path = pathlib.Path(cfg_raw or DEFAULT_CONFIG_PATH).expanduser()
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if cfg_raw is not None:
+            ap.error(f"config file not found: {cfg_path}")
+        return cfg_path, {}
+    except (OSError, ValueError) as exc:
+        ap.error(f"failed to read config {cfg_path}: {exc}")
+    if not isinstance(data, dict):
+        ap.error(f"config {cfg_path} must be a JSON object")
+    return cfg_path, data
+
+
+def check_allowed_backend(ap: argparse.ArgumentParser, backend: str,
+                          cfg_path: pathlib.Path | None, config: dict) -> None:
     env_allowed = os.environ.get("AGENT_WORKER_ALLOWED", "").strip()
     if env_allowed:
         if env_allowed in ("*", "all"):
@@ -1934,25 +1989,9 @@ def check_allowed_backend(ap: argparse.ArgumentParser, backend: str) -> None:
             )
         return
 
-    cfg_raw = os.environ.get("AGENT_WORKER_CONFIG")
-    if cfg_raw == "":
+    if "allowed_backends" not in config:
         return
-    cfg_path = pathlib.Path(cfg_raw or DEFAULT_CONFIG_PATH).expanduser()
-    if not cfg_path.exists():
-        if cfg_raw is not None:
-            ap.error(f"config file not found: {cfg_path}")
-        return
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError) as exc:
-        ap.error(f"failed to read config {cfg_path}: {exc}")
-        return
-    if not isinstance(data, dict):
-        ap.error(f"config {cfg_path} must be a JSON object")
-        return
-    if "allowed_backends" not in data:
-        return
-    raw_list = data["allowed_backends"]
+    raw_list = config["allowed_backends"]
     if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
         ap.error(f"allowed_backends in {cfg_path} must be a list of backend names")
         return
@@ -1967,6 +2006,104 @@ def check_allowed_backend(ap: argparse.ArgumentParser, backend: str) -> None:
         )
 
 
+def resolve_user_config(ap: argparse.ArgumentParser, args: argparse.Namespace,
+                        cfg_path: pathlib.Path | None, config: dict) -> bool | None:
+    if args.include_user_config is not None:
+        return args.include_user_config
+
+    env_value = os.environ.get("AGENT_WORKER_INCLUDE_USER_CONFIG", "").strip()
+    if env_value:
+        if env_value.lower() in ("1", "true", "all", "*"):
+            return True
+        if env_value.lower() in ("0", "false", "none"):
+            return False
+        names = [name.strip() for name in env_value.split(",")]
+        if any(name not in BACKENDS for name in names):
+            ap.error("AGENT_WORKER_INCLUDE_USER_CONFIG must be a boolean or comma-separated backend names")
+        return args.backend in names
+
+    if "include_user_config" in config:
+        value = config["include_user_config"]
+        if isinstance(value, bool):
+            return value
+        if not isinstance(value, list) or any(name not in BACKENDS for name in value):
+            ap.error(f"include_user_config in {cfg_path} must be a boolean or list of backend names")
+        if args.backend in value:
+            return True
+    return None
+
+
+def read_codex_root_fallback(source: str) -> dict:
+    """Read the provider's simple root assignments on Python without tomllib."""
+    values = {}
+    start = 0
+    containers = []
+    for token in TOML_VALUE_TOKEN_RE.finditer(source + "\n"):
+        text = token[0]
+        if text in ('"', "'"):
+            return {}  # Unterminated string.
+        if text in ("[", "{"):
+            if text == "[" and not containers and not source[start:token.start()].strip():
+                header = source[token.start():].partition("\n")[0]
+                return values if re.fullmatch(r"\[.+\][ \t]*(?:#.*)?", header) else {}
+            containers.append("]" if text == "[" else "}")
+        elif text in ("]", "}"):
+            if not containers or containers.pop() != text:
+                return {}
+        elif text == "\n" and not containers:
+            line = source[start:token.start()].strip()
+            start = token.end()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            key, value = key.strip(), value.strip()
+            if not sep or not key or not value or value.startswith("#"):
+                return {}
+            if key[0] in ('"', "'") and key[-1] == key[0]:
+                key = key[1:-1]
+            if key in CODEX_PROVIDER_KEYS:
+                if key in values:
+                    return {}
+                match = TOML_STRING_VALUE_RE.fullmatch(value)
+                if match:
+                    quoted = match[1]
+                    values[key] = json.loads(quoted) if quoted.startswith('"') else quoted[1:-1]
+                elif value.startswith(('"', "'")):
+                    return {}
+                else:
+                    values[key] = None
+    return {} if containers else values
+
+
+def detect_codex_provider() -> str:
+    try:
+        codex_home = pathlib.Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+        source = (codex_home / "config.toml").read_text(encoding="utf-8")
+        config = tomllib.loads(source) if tomllib is not None else read_codex_root_fallback(source)
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+    provider = config.get("model_provider")
+    if isinstance(provider, str) and provider.strip() and provider.strip().lower() != "openai":
+        # Keep arbitrary TOML strings on one line without terminal control characters.
+        label = "".join(ch for ch in " ".join(provider.split()) if ch.isprintable())
+        return label or "model_provider"
+    base_url = config.get("openai_base_url")
+    return "openai_base_url" if isinstance(base_url, str) and base_url.strip() else ""
+
+
+def isolated_auth_or_connection_failed(ctx: Ctx) -> bool:
+    if ctx.canceled or ctx.missing_bin or ctx.include_user_config or ctx.backend not in ISOLATED_BACKENDS:
+        return False
+    if ctx.auth_or_connection_error:
+        return True
+    try:
+        with ctx.stderr_file.open(encoding="utf-8", errors="replace") as log:
+            return any(AUTH_CONNECTION_RE.search(line) for line in log)
+    except OSError:
+        return False
+
+
 def main() -> int:
     if WINDOWS:
         for stream in (sys.stdout, sys.stderr):
@@ -1974,7 +2111,9 @@ def main() -> int:
                 stream.reconfigure(encoding="utf-8", errors="replace")
     ap = build_parser()
     args = ap.parse_intermixed_args()
-    check_allowed_backend(ap, args.backend)
+    cfg_path, config = load_local_config(ap)
+    check_allowed_backend(ap, args.backend, cfg_path, config)
+    args.include_user_config = resolve_user_config(ap, args, cfg_path, config)
 
     if args.resume is not None and not args.resume.strip():
         ap.error("--resume requires a non-empty session ID")
@@ -2066,6 +2205,7 @@ def main() -> int:
             rc, steps, cost = run_devin(ctx, ui)
     except _BackendNotFound as exc:
         rc = 127
+        ctx.missing_bin = True
         log_error(ctx, _missing_bin_message(exc.filename), mode="w")
         try:
             ctx.events_file.write_text("", encoding="utf-8")
@@ -2092,6 +2232,8 @@ def main() -> int:
         state = "已取消" if ctx.canceled else "失败"
         safe_print(format_timeline_block("❌", f"{state} (exit {rc}) · {steps} 步", ui.elapsed()))
         safe_print(f"{TIMELINE_RAIL}    日志: {ctx.stderr_file}")
+        if isolated_auth_or_connection_failed(ctx):
+            safe_print(f"{TIMELINE_RAIL}    提示: 当前为隔离模式；若使用中转或自定义配置，请加 --include-user-config 重试")
     return rc
 
 

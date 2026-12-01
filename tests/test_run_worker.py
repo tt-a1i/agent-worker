@@ -58,6 +58,8 @@ class WorkerTests(unittest.TestCase):
         self.dir = pathlib.Path(self._tmp.name)
         self.repo = self.dir / "repo"
         self.repo.mkdir()
+        self.codex_home = self.dir / "codex-home"
+        self.codex_home.mkdir()
         self._counter = 0
 
     def tearDown(self):
@@ -86,8 +88,10 @@ class WorkerTests(unittest.TestCase):
         }
         env["PYTHONIOENCODING"] = "utf-8"
         env["MOCK_PYTHON_EXE"] = sys.executable
+        env["CODEX_HOME"] = str(self.codex_home)
         env["AGENT_WORKER_CONFIG"] = ""
         env.pop("AGENT_WORKER_ALLOWED", None)
+        env.pop("AGENT_WORKER_INCLUDE_USER_CONFIG", None)
         env["AGENT_WORKER_DEVIN_DB"] = str(self.dir / "isolated-devin.db")
         if env_extra:
             env.update(env_extra)
@@ -199,6 +203,82 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("service_tier=default", argv)
         self.assertEqual(list(outdir.glob(".out.stage.*")), [])
 
+    def test_codex_auto_detects_custom_provider_or_base_url(self):
+        mock = self.write_mock("codex", "pass\n")
+        argv_file = self.dir / "argv.json"
+        config = self.codex_home / "config.toml"
+        for source, label, thinking in (
+            ('model_provider = "magpie" # relay\n[model_providers.magpie]\nname = "Magpie"\n', "magpie", "auto"),
+            ("model_provider = 'openai'\nopenai_base_url = 'https://relay.example/v1#route' # relay\n",
+             "openai_base_url", "off"),
+        ):
+            with self.subTest(label=label):
+                config.write_text(source, encoding="utf-8")
+                proc, _ = self.run_cli(
+                    "codex", mock, "--thinking", thinking, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertNotIn("--ignore-user-config", argv)
+                for setting in ("service_tier=default", "model_reasoning_effort=medium", "model_reasoning_summary=concise"):
+                    self.assertEqual(argv[argv.index(setting) - 1], "-c")
+                notices = [line for line in proc.stdout.splitlines() if "ℹ️" in line]
+                self.assertEqual(len(notices), 1)
+                self.assertTrue(notices[0].endswith(f"ℹ️ 检测到自定义 Codex provider ({label})，已自动保留用户配置"))
+                self.assertNotIn("relay.example", proc.stdout)
+
+    def test_codex_ignores_default_nested_or_malformed_provider_settings(self):
+        mock = self.write_mock("codex", "pass\n")
+        argv_file = self.dir / "argv.json"
+        for source in (
+            'model_provider = "OpEnAI"\nopenai_base_url = ""\n',
+            '[projects."/repo"]\nmodel_provider = "magpie"\n[mcp_servers.relays]\nopenai_base_url = "https://relay.example"\n',
+            'model_provider = "magpie"\nopenai_base_url = "unterminated\n',
+        ):
+            with self.subTest(source=source):
+                (self.codex_home / "config.toml").write_text(source, encoding="utf-8")
+                proc, _ = self.run_cli("codex", mock, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("--ignore-user-config", json.loads(argv_file.read_text(encoding="utf-8")))
+                self.assertNotIn("已自动保留用户配置", proc.stdout)
+
+    def test_codex_user_config_precedence(self):
+        (self.codex_home / "config.toml").write_text('model_provider = "magpie"\n', encoding="utf-8")
+        mock = self.write_mock("codex", "pass\n")
+        argv_file = self.dir / "argv.json"
+        config = self.dir / "config.json"
+        for setting, env_value, flags, isolated, auto in (
+            (False, "", (), True, False),
+            (True, "", (), False, False),
+            (["claude"], "", (), False, True),
+            (["codex"], "", (), False, False),
+            (True, "false", (), True, False),
+            (True, "claude", (), True, False),
+            (False, "codex, claude", (), False, False),
+            (False, "*", (), False, False),
+            (True, "all", ("--ignore-user-config",), True, False),
+            (["claude"], "", ("--ignore-user-config",), True, False),
+            (False, "none", ("--include-user-config",), False, False),
+        ):
+            with self.subTest(setting=setting, env=env_value, flags=flags):
+                config.write_text(json.dumps({"include_user_config": setting}), encoding="utf-8")
+                proc, _ = self.run_cli("codex", mock, *flags, prompt="go", env_extra={
+                    "MOCK_ARGV": str(argv_file),
+                    "AGENT_WORKER_CONFIG": str(config),
+                    "AGENT_WORKER_INCLUDE_USER_CONFIG": env_value,
+                })
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertEqual("--ignore-user-config" in argv, isolated)
+                self.assertEqual("已自动保留用户配置" in proc.stdout, auto)
+
+    def test_user_config_flags_are_mutually_exclusive(self):
+        proc, _ = self.run_cli(
+            "codex", self.dir / "unused", "--include-user-config", "--ignore-user-config", prompt="go",
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("not allowed with argument --include-user-config", proc.stderr)
+
     def test_codex_review_base_native(self):
         argv_file = self.dir / "codex-review-argv.json"
         mock = self.write_mock("codex", """
@@ -262,6 +342,24 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(rule, "─" * 50)
         self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ❌ 失败 \(exit 3\) · 0 步$")
         self.assertEqual(log, f"      │    日志: {outdir / 'stderr.log'}")
+
+    def test_isolated_auth_or_connection_failure_suggests_using_user_config(self):
+        hint = "      │    提示: 当前为隔离模式；若使用中转或自定义配置，请加 --include-user-config 重试"
+        for backend, body, rc in (
+            ("codex", 'print(json.dumps({"type": "turn.failed", "error": {"message": "HTTP 401"}}))\n', 1),
+            ("claude", 'print(json.dumps({"type": "result", "is_error": True, "subtype": "error_during_execution", '
+                       '"errors": ["Not logged in"]}))\n', 1),
+            ("qoder", 'print("Proxy connection refused", file=sys.stderr)\nsys.exit(3)\n', 3),
+        ):
+            mock = self.write_mock(backend, body)
+            for flags in ((), ("--include-user-config",)):
+                with self.subTest(backend=backend, flags=flags):
+                    proc, outdir = self.run_cli(backend, mock, *flags, prompt="go")
+                    self.assertEqual(proc.returncode, rc, proc.stderr)
+                    self.assertEqual(self.read(outdir, "exit").strip(), str(rc))
+                    log = f"      │    日志: {outdir / 'stderr.log'}"
+                    self.assertTrue(proc.stdout.endswith(log + "\n" if flags else f"{log}\n{hint}\n"))
+                    self.assertEqual(proc.stdout.count(hint), 0 if flags else 1)
 
     def test_codex_stale_out_dir_is_not_reused(self):
         outdir = self.path("reused")
@@ -339,6 +437,17 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         argv = json.loads(argv_file.read_text())
         self.assertNotIn("--strict-mcp-config", argv)
+
+    def test_claude_includes_user_config_from_backend_list(self):
+        argv_file = self.dir / "claude-argv.json"
+        config = self.dir / "config.json"
+        config.write_text(json.dumps({"allowed_backends": ["codex"], "include_user_config": ["claude"]}), encoding="utf-8")
+        mock = self.write_mock("claude", "pass\n")
+        proc, _ = self.run_cli("claude", mock, prompt="go", env_extra={
+            "MOCK_ARGV": str(argv_file), "AGENT_WORKER_CONFIG": str(config), "AGENT_WORKER_ALLOWED": "claude",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("--strict-mcp-config", json.loads(argv_file.read_text(encoding="utf-8")))
 
     def test_claude_fork_does_not_publish_parent_sid(self):
         outdir = self.path("fork-sid")
@@ -1274,6 +1383,29 @@ class RunnerUnitTests(unittest.TestCase):
         cls.worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.worker)
 
+    def test_codex_provider_detection_with_stdlib_and_fallback_parsers(self):
+        worker = self.worker
+        parsers = {"fallback": None}
+        if worker.tomllib is not None:
+            parsers["tomllib"] = worker.tomllib
+        with tempfile.TemporaryDirectory() as temp:
+            codex_home = pathlib.Path(temp) / ".codex"
+            codex_home.mkdir()
+            config = codex_home / "config.toml"
+            for parser_name, parser in parsers.items():
+                with patch.dict(os.environ, {"CODEX_HOME": "", "HOME": temp, "USERPROFILE": temp}), \
+                        patch.object(worker, "tomllib", parser):
+                    for source, expected in (
+                        ('# model_provider = "ignored"\n"model_provider" = "magpie#test" # trailing', "magpie#test"),
+                        ('notify = [\n "command", # comment\n]\nopenai_base_url = "https://relay.example"', "openai_base_url"),
+                        ('developer_instructions = """\nmodel_provider = "ignored"\n"""', ""),
+                        ('[mcp_servers.test]\nmodel_provider = "nested"', ""),
+                        ('model_provider = "magpie"\n[invalid', ""),
+                    ):
+                        with self.subTest(parser=parser_name, source=source):
+                            config.write_text(source, encoding="utf-8")
+                            self.assertEqual(worker.detect_codex_provider(), expected)
+
     def test_windows_backend_lookup_skips_implicit_current_directory(self):
         worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
@@ -1282,7 +1414,8 @@ class RunnerUnitTests(unittest.TestCase):
             current.mkdir()
             on_path.mkdir()
             (current / "codex.cmd").touch()
-            env = {"PATH": f";.;{on_path};", "PATHEXT": ".cmd;.exe", "AGENT_WORKER_CONFIG": ""}
+            env = {"PATH": f";.;{on_path};", "PATHEXT": ".cmd;.exe", "AGENT_WORKER_CONFIG": "",
+                   "CODEX_HOME": str(root / "codex-home")}
             argv = [str(SCRIPT), "codex", "-C", str(current), "-d", str(outdir), "go"]
 
             old_cwd = os.getcwd()

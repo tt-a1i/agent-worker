@@ -61,7 +61,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 - **实时进度**：把后端原始流式事件翻译成 `💬` 说明、`✏️` 文件改动、`🧪` 测试线索、`🤝` 子代理和 40 秒心跳，避免刷屏的原始日志。
 - **干净上下文**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
 - **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
-- **隔离运行（部分后端）**：`codex`/`claude`/`qoder` 默认跳过用户全局 MCP/插件配置（保留登录态），需要时用 `--include-user-config` 恢复；`kimi`/`devin` 无此隔离。
+- **隔离运行（部分后端）**。`codex`、`claude` 和 `qoder` 默认跳过用户全局配置并保留登录态。Codex 检测到自定义 provider 或中转地址时会自动保留用户配置。
 - **进程树清理**：macOS 和 Linux 使用 POSIX 进程组，Windows 必须成功将进程加入 Job Object 才会启动。取消后最多等待 5 秒，收到第二次信号时会立即强制退出。
 - **UTF-8 流式输出**：保留跨读取分块的多字节字符和文件末尾没有换行的内容，Windows 终端输出也使用 UTF-8。
 - **仅标准库**：零第三方依赖。
@@ -174,11 +174,16 @@ EOF
 
 | 变量 / 配置 | 作用 |
 | --- | --- |
-| `~/.config/agent-worker/config.json` | 可选本地配置，如 `{"allowed_backends": ["codex", "qoder"]}` 用于限制本机允许调用的后端 |
+| `~/.config/agent-worker/config.json` | 可选本地配置。`allowed_backends` 限制可调用的后端，`include_user_config` 控制用户配置隔离。 |
 | `AGENT_WORKER_ALLOWED` | 逗号分隔的后端白名单（如 `codex,qoder`，传 `*` 放行全部），优先级高于配置文件 |
 | `AGENT_WORKER_CONFIG` | 覆盖配置文件路径。显式指定的文件不存在时会报错，传空字符串可关闭配置加载。 |
+| `AGENT_WORKER_INCLUDE_USER_CONFIG` | 覆盖文件中的 `include_user_config`。`1`、`true`、`all`、`*` 保留所有后端的用户配置。`0`、`false`、`none` 强制隔离。后端列表（如 `codex,claude`）仅为列出的后端保留用户配置。 |
 | `AGENT_WORKER_<BACKEND>_BIN` | 覆盖后端可执行文件路径，如 `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | 覆盖 Devin 会话数据库路径（默认 `~/.local/share/devin/cli/sessions.db`） |
+
+单次运行可用 `--include-user-config` 保留用户配置，或用 `--ignore-user-config` 强制隔离。这两个选项互斥，优先级高于环境变量和配置文件。配置文件中，`"include_user_config": true` 保留所有后端的用户配置，`false` 强制隔离并关闭自动检测，`["codex", "claude"]` 为列出的后端保留用户配置。未列出的 Codex 仍可触发自动检测。Kimi 和 Devin 始终保留用户配置。
+
+当没有显式设置 Codex 的配置模式时，运行器检查 `$CODEX_HOME/config.toml`（`CODEX_HOME` 为空或未设置时使用 `~/.codex/config.toml`）。顶层 `model_provider` 指定非 `openai` 的 provider，或顶层 `openai_base_url` 为非空字符串时，运行器会在时间线上提示已自动保留用户配置，并继续显式设置推理力度、服务档位和简洁推理摘要。隔离运行遇到认证、连接或 provider 错误时，日志路径下方会提示用 `--include-user-config` 重试。
 
 ## 测试
 

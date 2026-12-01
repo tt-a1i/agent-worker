@@ -61,7 +61,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 - **Live progress**: raw streaming events are translated into `💬` commentary, `✏️` file edits, `🧪` test cues, `🤝` subagents, and 40-second heartbeats instead of noisy raw logs.
 - **Clean context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin does not support fork; Kimi resolves the forked session ID automatically).
-- **Isolated runtime (partial)**: `codex`/`claude`/`qoder` skip user-global MCP/plugin configuration by default (auth is preserved); add `--include-user-config` to restore it. `kimi`/`devin` have no such isolation.
+- **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
 - **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
 - **UTF-8 streaming** preserves multibyte characters across pipe reads and flushes an unterminated final line. Terminal output uses UTF-8 on Windows.
 - **Standard library only**.
@@ -174,11 +174,16 @@ The runner removes temporary prompt files when the run ends. On macOS and Linux 
 
 | Variable / Config | Purpose |
 | --- | --- |
-| `~/.config/agent-worker/config.json` | Optional local config, e.g. `{"allowed_backends": ["codex", "qoder"]}` to restrict enabled backends on a machine |
+| `~/.config/agent-worker/config.json` | Optional local config. `allowed_backends` limits which backends can run, and `include_user_config` controls configuration isolation. |
 | `AGENT_WORKER_ALLOWED` | Comma-separated backend allowlist (e.g. `codex,qoder`, or `*` for all); overrides the config file |
 | `AGENT_WORKER_CONFIG` | Override the config file path. A missing explicit path is an error. Set to `""` to disable loading. |
+| `AGENT_WORKER_INCLUDE_USER_CONFIG` | Overrides `include_user_config` in the file. Use `1`, `true`, `all`, or `*` to keep user config for every backend, or `0`, `false`, or `none` to force isolation. A comma-separated list such as `codex,claude` keeps user config only for those backends. |
 | `AGENT_WORKER_<BACKEND>_BIN` | Override the backend executable path, e.g. `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | Override the Devin session database path (default `~/.local/share/devin/cli/sessions.db`) |
+
+For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi and Devin always keep user configuration.
+
+When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/config.toml`, using `~/.codex/config.toml` when `CODEX_HOME` is empty or unset. A top-level `model_provider` other than `openai` or a nonempty top-level `openai_base_url` keeps user configuration and adds a timeline notice. The runner still passes its reasoning effort, service tier, and concise reasoning summary settings explicitly. If an isolated run hits an auth, connection, or provider error, the failure summary suggests retrying with `--include-user-config`.
 
 ## Tests
 
