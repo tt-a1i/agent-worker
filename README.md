@@ -62,33 +62,39 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 - **干净上下文**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
 - **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
 - **隔离运行（部分后端）**：`codex`/`claude`/`qoder` 默认跳过用户全局 MCP/插件配置（保留登录态），需要时用 `--include-user-config` 恢复；`kimi`/`devin` 无此隔离。
-- **进程组生命周期**：SIGINT/SIGTERM/SIGHUP 转发到整个进程组，取消 5 秒未退出或收到二次信号即 SIGKILL；即使组长先退出也会回收仍存活的后代进程与继承的管道。
-- **UTF-8 安全**：按字节缓冲、按行切分，跨 8192 字节块的多字节中文边界与末尾无换行均可正确处理。
+- **进程树清理**：macOS 和 Linux 使用 POSIX 进程组，Windows 必须成功将进程加入 Job Object 才会启动。取消后最多等待 5 秒，收到第二次信号时会立即强制退出。
+- **UTF-8 流式输出**：保留跨读取分块的多字节字符和文件末尾没有换行的内容，Windows 终端输出也使用 UTF-8。
 - **仅标准库**：零第三方依赖。
 
 ## 环境要求
 
 - Python 3.9+（仅标准库）。
-- **POSIX 系统**（macOS / Linux）：依赖进程组、POSIX 信号与 `select` 管道监督，不支持原生 Windows。
+- macOS、Linux 或原生 Windows。
 - 至少安装并登录一个后端 CLI：
   - `codex`（Codex CLI）
   - `claude`（Claude Code）
   - `qodercli`（Qoder）
   - `kimi`（Kimi Code）
   - `devin`（Devin 桌面版内置 CLI）
-- macOS 上会自动探测常见安装路径；其它平台请确保对应命令在 `PATH` 中，或用环境变量指定二进制。
+- 在 `PATH` 和常见安装位置查找可执行文件，包括 Windows 上由 npm 安装的批处理脚本。也可用对应后端的环境变量指定路径。
 
 ## 快速开始
 
 ```bash
 git clone https://github.com/tt-a1i/agent-worker.git
-d=$(mktemp -d /tmp/worker.codex.XXXXXX)
-python3 agent-worker/scripts/run_worker.py codex -C /path/to/repo -d "$d" <<'EOF'
+python3 agent-worker/scripts/run_worker.py codex -C /path/to/repo <<'EOF'
 修复 tests/test_parser.py 中的失败用例；先复现，再最小改动修复，并只运行相关测试。
 在最终回复中报告实际执行的验证命令、特殊的工具链或环境路径、未验证项和超出任务范围的改动。运行器会自动保存最终回复，请勿在仓库中创建报告文件。
 EOF
-cat "$d/out.md"
 ```
+
+在 PowerShell 中可用 Windows Python 启动器运行，将任务要求直接作为字符串传入。
+
+```powershell
+py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失败用例，修复后运行受影响的测试。'
+```
+
+在 Bash 和 PowerShell 中都可以省略 `-d`，运行器会在系统临时目录下创建新目录，并在成功摘要中打印完整的报告路径。传入 `-d` 可指定日志和会话信息的保存目录。
 
 ## 后端与默认模型
 
@@ -121,8 +127,7 @@ Claude 和 Qoder 通过 `--setting-sources project,local --strict-mcp-config` �
 ### 执行任务
 
 ```bash
-d=$(mktemp -d /tmp/worker.claude.XXXXXX)
-python3 scripts/run_worker.py claude -C "$repo" -d "$d" -m sonnet -e medium <<'EOF'
+python3 scripts/run_worker.py claude -C "$repo" -m sonnet -e medium <<'EOF'
 <目标、已知复现步骤/错误/路径、验证期望、提交停止点>
 EOF
 ```
@@ -131,12 +136,10 @@ EOF
 
 ```bash
 # Codex 原生 diff 评审
-d2=$(mktemp -d /tmp/worker.review.XXXXXX)
-python3 scripts/run_worker.py codex -C "$repo" -d "$d2" -o "$d2/review.md" --review --base main
+python3 scripts/run_worker.py codex -C "$repo" --review --base main
 
 # 其它后端：--review + 只读提示词
-d3=$(mktemp -d /tmp/worker.review.XXXXXX)
-python3 scripts/run_worker.py qoder -C "$repo" -d "$d3" -o "$d3/review.md" --review <<'EOF'
+python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
 检查 `git diff main...HEAD`，报告真实缺陷、回归和缺失边界。请勿创建或修改文件、快照及其他产物。
 EOF
 ```
@@ -144,14 +147,13 @@ EOF
 ### 续跑与分叉
 
 ```bash
-# 续跑（务必使用新的 -d，避免覆盖上次的日志）
-d2=$(mktemp -d /tmp/worker.resume.XXXXXX)
-python3 scripts/run_worker.py codex -C "$repo" -d "$d2" --resume "$(cat "$d/sid")" <<'EOF'
+# 将 $d 设为上次运行的输出目录，本次省略 -d 以生成新的日志。
+python3 scripts/run_worker.py codex -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
 修复以下已确认问题并重新验证……
 EOF
 
 # 分叉出另一条路线（后端需与取得 sid 的后端一致）
-python3 scripts/run_worker.py codex -C "$repo" -d "$d3" --fork "$(cat "$d/sid")" <<'EOF'
+python3 scripts/run_worker.py codex -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
 尝试另一种实现方案……
 EOF
 ```
@@ -165,7 +167,8 @@ EOF
 | `stderr.log` | 后端 stderr（失败时查看） |
 | `sid` | 新会话 ID（仅在确认后写入，用于 `--resume`/`--fork`） |
 | `exit` | 最终退出码 |
-| `.prompt.*` | Devin 提示词和超长 Kimi 提示词的临时文件（权限 `0600`，运行结束自动删除） |
+
+运行结束后会删除临时提示词文件。macOS 和 Linux 将文件保存在输出目录中，权限为 `0600`。Windows 将文件保存在用户临时目录下的独立目录中。
 
 ## 环境变量与本地配置
 

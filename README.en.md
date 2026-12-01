@@ -62,33 +62,39 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 - **Clean context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin does not support fork; Kimi resolves the forked session ID automatically).
 - **Isolated runtime (partial)**: `codex`/`claude`/`qoder` skip user-global MCP/plugin configuration by default (auth is preserved); add `--include-user-config` to restore it. `kimi`/`devin` have no such isolation.
-- **Process-group lifecycle**: SIGINT/SIGTERM/SIGHUP are forwarded to the whole process group; a cancel that outlives a 5-second grace (or a second signal) escalates to SIGKILL, and surviving descendants plus inherited pipes are reclaimed even after the group leader exits.
-- **UTF-8 safe**: byte-level buffering with line splitting handles multibyte boundaries across 8192-byte chunks and EOF without a trailing newline.
+- **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
+- **UTF-8 streaming** preserves multibyte characters across pipe reads and flushes an unterminated final line. Terminal output uses UTF-8 on Windows.
 - **Standard library only**.
 
 ## Requirements
 
 - Python 3.9+ (stdlib only).
-- **POSIX system** (macOS / Linux): process groups, POSIX signals, and `select`-based pipe supervision are required; native Windows is unsupported.
+- macOS, Linux, or native Windows.
 - At least one installed and authenticated backend CLI:
   - `codex` (Codex CLI)
   - `claude` (Claude Code)
   - `qodercli` (Qoder)
   - `kimi` (Kimi Code)
   - `devin` (the CLI bundled with the Devin desktop app)
-- Common macOS install locations are probed automatically; elsewhere ensure the binary is on `PATH` or point to it via an environment variable.
+- The runner searches `PATH` and common install locations, including npm batch shims on Windows. You can also set a backend-specific environment variable to point to the executable.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/tt-a1i/agent-worker.git
-d=$(mktemp -d /tmp/worker.codex.XXXXXX)
-python3 agent-worker/scripts/run_worker.py codex -C /path/to/repo -d "$d" <<'EOF'
+python3 agent-worker/scripts/run_worker.py codex -C /path/to/repo <<'EOF'
 Fix the failing case in tests/test_parser.py: reproduce first, then make the minimal fix and run only the affected tests.
 In your final response, report the exact verification commands you ran, any non-obvious toolchain or environment paths, anything left unverified, and any out-of-scope edits. The runner saves your final response automatically. Do not create report files in the repo.
 EOF
-cat "$d/out.md"
 ```
+
+In PowerShell, use the Windows Python launcher and pass the prompt as a string.
+
+```powershell
+py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' 'Reproduce the failing test, fix it, and run the affected tests.'
+```
+
+Omit `-d` in either shell to use a new directory in the system temp folder. Open the exact report path printed in the success summary. Use `-d` to choose where the runner saves logs and session information.
 
 ## Backends and default models
 
@@ -121,8 +127,7 @@ Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to ke
 ### Execute a task
 
 ```bash
-d=$(mktemp -d /tmp/worker.claude.XXXXXX)
-python3 scripts/run_worker.py claude -C "$repo" -d "$d" -m sonnet -e medium <<'EOF'
+python3 scripts/run_worker.py claude -C "$repo" -m sonnet -e medium <<'EOF'
 <goal, known repro/errors/paths, verification expectations, and git stopping point>
 EOF
 ```
@@ -131,12 +136,10 @@ EOF
 
 ```bash
 # Codex native diff review
-d2=$(mktemp -d /tmp/worker.review.XXXXXX)
-python3 scripts/run_worker.py codex -C "$repo" -d "$d2" -o "$d2/review.md" --review --base main
+python3 scripts/run_worker.py codex -C "$repo" --review --base main
 
 # Other backends: --review with a read-only prompt
-d3=$(mktemp -d /tmp/worker.review.XXXXXX)
-python3 scripts/run_worker.py qoder -C "$repo" -d "$d3" -o "$d3/review.md" --review <<'EOF'
+python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
 Inspect `git diff main...HEAD` and report real bugs, regressions, and missing edge cases. Do not create or modify files, snapshots, or other artifacts.
 EOF
 ```
@@ -144,14 +147,13 @@ EOF
 ### Resume and fork
 
 ```bash
-# Resume (always use a fresh -d so previous logs are not overwritten)
-d2=$(mktemp -d /tmp/worker.resume.XXXXXX)
-python3 scripts/run_worker.py codex -C "$repo" -d "$d2" --resume "$(cat "$d/sid")" <<'EOF'
+# Set $d to the previous run's output directory. Omit -d for fresh logs.
+python3 scripts/run_worker.py codex -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
 Fix the verified findings below and re-run the checks...
 EOF
 
 # Branch a second approach (use the same backend that produced the sid)
-python3 scripts/run_worker.py codex -C "$repo" -d "$d3" --fork "$(cat "$d/sid")" <<'EOF'
+python3 scripts/run_worker.py codex -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
 Try an alternative implementation...
 EOF
 ```
@@ -165,7 +167,8 @@ EOF
 | `stderr.log` | Backend stderr (inspect on failure) |
 | `sid` | New session ID (written only after confirmation; for `--resume`/`--fork`) |
 | `exit` | Final exit code |
-| `.prompt.*` | Temporary files for Devin prompts and oversized Kimi prompts (mode `0600`, removed when the run ends) |
+
+The runner removes temporary prompt files when the run ends. On macOS and Linux it stores them in the output directory with mode `0600`. On Windows it stores them in a separate directory under the user's temp directory.
 
 ## Environment variables and local config
 

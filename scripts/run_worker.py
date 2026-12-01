@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import contextlib
+import ctypes
 import errno
 import json
+import ntpath
 import os
 import pathlib
+import queue
 import re
 import selectors
 import shutil
@@ -21,6 +25,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from ctypes import wintypes
 
 TEST_BUILD_RE = re.compile(
     r"\b(vitest|jest|pytest|unittest|ctest|cargo\s+(?:test|check|clippy|build)|go\s+test|"
@@ -32,10 +37,12 @@ RULE_LINE = "─" * 50
 BODY_WIDTH = 58
 TIMELINE_RAIL = "      │"
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:@+-]+| +|[^A-Za-z0-9_./:@+-]")
+WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
 BACKENDS = ("codex", "claude", "qoder", "kimi", "devin")
 TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin"}
 BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin"}
+WINDOWS = os.name == "nt"
 FALLBACK_BINS = {
     "codex": [],
     "claude": ["~/.npm-global/bin/claude", "~/.local/bin/claude"],
@@ -46,6 +53,19 @@ FALLBACK_BINS = {
         "~/.local/bin/devin",
     ],
 }
+if WINDOWS:
+    for backend, candidates in FALLBACK_BINS.items():
+        name = BIN_NAMES[backend]
+        candidates[:] = [
+            rf"%LOCALAPPDATA%\Programs\{backend}\{name}.exe",
+            rf"%USERPROFILE%\.local\bin\{name}.exe",
+            rf"%APPDATA%\npm\{name}.cmd",
+        ]
+    FALLBACK_BINS["qoder"].insert(0, r"%USERPROFILE%\.qoder\entry\qodercli.exe")
+    FALLBACK_BINS["kimi"].insert(0, r"%USERPROFILE%\.kimi-code\bin\kimi.exe")
+    FALLBACK_BINS["devin"][:0] = [
+        rf"%LOCALAPPDATA%\devin\cli\bin\devin.{ext}" for ext in ("exe", "cmd")
+    ]
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "WriteFile")
 BASH_TOOLS = ("Bash", "Shell")
@@ -54,7 +74,7 @@ TASK_TOOLS = ("Task", "Agent", "Subagent")
 CANCEL_GRACE = 5.0
 DRAIN_DEADLINE = 0.5
 KIMI_FORK_TIMEOUT = 30.0
-KIMI_PROMPT_FILE_THRESHOLD = 96_000
+KIMI_PROMPT_FILE_THRESHOLD = 4_000 if WINDOWS else 96_000
 DEVIN_POLL_INTERVAL = 1.0
 THINK_INTERVAL = 12.0
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
@@ -80,21 +100,38 @@ def safe_print(text: str = "") -> float:
 
 
 def short_path(p: str, root: str) -> str:
-    try:
-        real_p = os.path.realpath(p)
-        real_r = os.path.realpath(root)
-        rp = os.path.relpath(real_p, real_r)
-        if not rp.startswith(".."):
-            parts = pathlib.Path(rp).parts
-            return str(pathlib.Path(*parts[-3:])) if len(parts) > 4 else rp
-    except Exception:
-        pass
-    parts = pathlib.Path(p).parts
+    windows_path = WINDOWS or WINDOWS_ABSOLUTE_RE.match(p) or WINDOWS_ABSOLUTE_RE.match(root)
+    path = ntpath if windows_path else os.path
+    pure = pathlib.PureWindowsPath if windows_path else pathlib.PurePosixPath
+
+    def canonical(value: str) -> str:
+        try:
+            return path.realpath(value)
+        except (OSError, ValueError):
+            return path.abspath(value)
+
+    real_p = canonical(p)
+
+    def relative_to(base: str):
+        try:
+            if path.commonpath([path.normcase(real_p), path.normcase(base)]) == path.normcase(base):
+                return path.relpath(real_p, base)
+        except ValueError:  # Different Windows drives
+            pass
+        return None
+
+    rp = relative_to(canonical(root))
+    if rp is not None:
+        parts = pure(rp).parts
+        return path.join(*parts[-3:]) if len(parts) > 4 else rp
+    parts = pure(p).parts
     if len(parts) <= 3:
         return p
-    if parts[:2] == ("/", "tmp") or (len(parts) >= 3 and parts[1] == "tmp"):
-        return "/tmp/" + "/".join(parts[-2:]) if len(parts) > 3 else p
-    return "/".join(parts[-3:])
+    temp_dir = tempfile.gettempdir()
+    temp_relative = relative_to(canonical(temp_dir))
+    if temp_relative is not None:
+        return path.join(temp_dir, *pure(temp_relative).parts[-2:])
+    return path.join(*parts[-3:])
 
 
 def char_width(ch: str) -> int:
@@ -267,21 +304,79 @@ def parse_tool_args(raw) -> dict:
     return {}
 
 
-def resolve_bin(backend: str) -> str:
+class _BackendNotFound(FileNotFoundError):
+    pass
+
+
+def _missing_bin_message(program: str) -> str:
+    return f"❌ 找不到可执行文件 {program}，请确认已安装并在 PATH 中"
+
+
+def _find_on_path(program: str) -> tuple[str | None, str | None]:
+    pathsep = ";" if WINDOWS else os.pathsep
+    candidates = [program]
+    if WINDOWS:
+        extensions = [ext for ext in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(pathsep) if ext]
+        if not any(program.lower().endswith(ext.lower()) for ext in extensions):
+            candidates = [program + ext for ext in extensions]
+    inaccessible = None
+    for entry in os.environ.get("PATH", "").split(pathsep):
+        if not entry or os.path.normpath(entry) == ".":
+            continue
+        directory = os.path.abspath(entry)
+        for name in candidates:
+            candidate = os.path.join(directory, name)
+            if os.path.isfile(candidate):
+                if WINDOWS or os.access(candidate, os.X_OK):
+                    return candidate, None
+                inaccessible = inaccessible or candidate
+    return None, inaccessible
+
+
+def resolve_bin(backend: str, *, cwd=None) -> str:
     env = (
         os.environ.get(f"AGENT_WORKER_{backend.upper()}_BIN")
         or os.environ.get(f"CLI_WORKER_{backend.upper()}_BIN")
     )
     if env:
-        return os.path.expanduser(env)
-    found = shutil.which(BIN_NAMES[backend])
+        program = os.path.expanduser(env)
+        if os.path.dirname(program):
+            path = os.path.abspath(os.path.join(cwd, program) if cwd is not None else program)
+            try:
+                os.stat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                raise _BackendNotFound(errno.ENOENT, os.strerror(errno.ENOENT), path) from None
+            except PermissionError:
+                # Let the launch report a permission error as it did before.
+                pass
+            return path
+        found, inaccessible = _find_on_path(program)
+        if found or inaccessible:
+            return found or inaccessible
+        raise _BackendNotFound(errno.ENOENT, os.strerror(errno.ENOENT), program)
+
+    program = BIN_NAMES[backend]
+    found, inaccessible = _find_on_path(program)
     if found:
         return found
     for cand in FALLBACK_BINS[backend]:
-        p = os.path.expanduser(cand)
-        if os.path.exists(p):
+        p = os.path.expanduser(os.path.expandvars(cand) if WINDOWS else cand)
+        if not os.path.isabs(p):
+            continue
+        try:
+            regular = stat.S_ISREG(os.stat(p).st_mode)
+        except PermissionError:
+            inaccessible = inaccessible or p
+            continue
+        except OSError:
+            continue
+        if regular and (WINDOWS or os.access(p, os.X_OK)):
             return p
-    return BIN_NAMES[backend]
+        if regular:
+            inaccessible = inaccessible or p
+    if inaccessible:
+        return inaccessible
+    raise _BackendNotFound(errno.ENOENT, os.strerror(errno.ENOENT), program)
 
 
 def fmt_cost(total_cost_usd, total_credits) -> str:
@@ -428,11 +523,11 @@ class Ctx:
         self.backend = args.backend
         self.title = TITLES[self.backend]
         self.repo = os.path.abspath(args.repo)
-        self.repo_name = os.path.basename(self.repo.rstrip("/")) or self.repo
+        self.repo_name = os.path.basename(self.repo.rstrip("/\\")) or self.repo
         if args.out_dir:
             self.out_dir = pathlib.Path(os.path.abspath(args.out_dir))
         else:
-            self.out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"worker.{self.backend}.", dir="/tmp"))
+            self.out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"worker.{self.backend}."))
         self.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.out_file = (
             pathlib.Path(os.path.abspath(args.out_file)) if args.out_file else self.out_dir / "out.md"
@@ -455,9 +550,104 @@ class Ctx:
 
 def write_private_text(path: pathlib.Path, text: str) -> None:
     path.unlink(missing_ok=True)
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+    # Windows honors the owner write bit as the file's writable attribute.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
+
+
+def _windows_user_sid(advapi32, local_free) -> str:
+    get_token_information = advapi32.GetTokenInformation
+    get_token_information.argtypes = (
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+    )
+    token = wintypes.HANDLE(-4)  # GetCurrentProcessToken() pseudo-handle
+    token_user = 1
+    size = wintypes.DWORD()
+    get_token_information(token, token_user, None, 0, ctypes.byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    user = ctypes.create_string_buffer(size.value)
+    if not get_token_information(token, token_user, user, size, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+    convert_sid = advapi32.ConvertSidToStringSidW
+    convert_sid.argtypes = (ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))
+    sid = ctypes.cast(user, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER starts with the SID pointer.
+    sid_text = ctypes.c_void_p()
+    if not convert_sid(sid, ctypes.byref(sid_text)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.wstring_at(sid_text)
+    finally:
+        local_free(sid_text)
+
+
+def _create_windows_prompt_dir(path: pathlib.Path) -> None:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    local_free = kernel32.LocalFree
+    local_free.argtypes = (wintypes.HLOCAL,)
+    local_free.restype = wintypes.HLOCAL
+
+    # CreateDirectoryW ignores the security descriptor on volumes without ACLs.
+    volume = ctypes.create_unicode_buffer(32768)
+    get_volume_path = kernel32.GetVolumePathNameW
+    get_volume_path.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+    get_volume_info = kernel32.GetVolumeInformationW
+    get_volume_info.argtypes = (
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+    )
+    flags = wintypes.DWORD()
+    if not get_volume_path(str(path.parent), volume, len(volume)) or not get_volume_info(
+        volume.value, None, 0, None, None, ctypes.byref(flags), None, 0,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not flags.value & 0x08:  # FILE_PERSISTENT_ACLS
+        raise OSError(f"Windows 临时目录所在的文件系统不支持 ACL: {path.parent}")
+
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+
+    sid = _windows_user_sid(advapi32, local_free)
+    # Set the owner explicitly and let only that user access the directory and its files.
+    sddl = f"O:{sid}D:P(A;OICI;GA;;;{sid})"
+    convert_sd = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert_sd.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.DWORD),
+    )
+    create_directory = kernel32.CreateDirectoryW
+    create_directory.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(SecurityAttributes))
+    descriptor = ctypes.c_void_p()
+    if not convert_sd(sddl, 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        attrs = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
+        if not create_directory(str(path), ctypes.byref(attrs)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        local_free(descriptor)
+
+
+@contextlib.contextmanager
+def private_prompt(ctx: Ctx, text: str, suffix: str):
+    directory = ctx.out_dir
+    if WINDOWS:
+        directory = pathlib.Path(tempfile.gettempdir()) / f"worker.prompt.{uuid.uuid4().hex}"
+        try:
+            _create_windows_prompt_dir(directory)
+        except (OSError, AttributeError) as exc:
+            raise OSError(f"无法创建仅当前用户可访问的提示词目录: {exc}") from exc
+    path = directory / f".prompt.{os.getpid()}{suffix}"
+    try:
+        write_private_text(path, text)
+        yield path
+    finally:
+        if WINDOWS:
+            shutil.rmtree(directory)
+        else:
+            path.unlink(missing_ok=True)
 
 
 def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
@@ -484,7 +674,8 @@ def log_error(ctx: Ctx, msg: str, mode: str = "a") -> None:
 def write_report(ctx: Ctx, body: str, rc: int, ui: UI) -> int:
     try:
         ctx.out_file.parent.mkdir(parents=True, exist_ok=True)
-        ctx.out_file.write_text(body or "", encoding="utf-8")
+        with ctx.out_file.open("w", encoding="utf-8", newline="") as report:
+            report.write(body or "")
     except OSError as exc:
         log_error(ctx, f"❌ 无法写入报告 {ctx.out_file}: {exc}")
         return rc or 2
@@ -500,62 +691,334 @@ def _killpg(pgid: int, sig: int) -> None:
         pass
 
 
+def _win_function(kernel32, name, result, *args):
+    fn = getattr(kernel32, name)
+    fn.restype = result
+    fn.argtypes = args
+    return fn
+
+
+class _WindowsJob:
+    def __init__(self):
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+                ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+                ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                ("scheduling", wintypes.DWORD),
+            ]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("basic", BasicLimits), ("io_counters", ctypes.c_uint64 * 6),
+                ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = wintypes.HANDLE
+        create = _win_function(kernel32, "CreateJobObjectW", handle, ctypes.c_void_p, wintypes.LPCWSTR)
+        configure = _win_function(kernel32, "SetInformationJobObject", wintypes.BOOL,
+                                  handle, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        self._assign = _win_function(kernel32, "AssignProcessToJobObject", wintypes.BOOL, handle, handle)
+        self._close = _win_function(kernel32, "CloseHandle", wintypes.BOOL, handle)
+        self.handle = create(None, None)
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        limits = ExtendedLimits()
+        limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not configure(self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            error = ctypes.WinError(ctypes.get_last_error())
+            self.close()
+            raise error
+
+    def attach(self, proc) -> None:
+        if not self._assign(self.handle, int(proc._handle)):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def close(self) -> None:
+        if self.handle:
+            self._close(self.handle)
+            self.handle = None
+
+
+def _resume_windows_process(pid: int) -> None:
+    """Resume the primary thread of a suspended Popen process."""
+    class ThreadEntry(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("usage", wintypes.DWORD),
+            ("thread_id", wintypes.DWORD), ("owner_pid", wintypes.DWORD),
+            ("base_priority", wintypes.LONG), ("delta_priority", wintypes.LONG),
+            ("flags", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle, dword, boolean = wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL
+    snapshot = _win_function(kernel32, "CreateToolhelp32Snapshot", handle, dword, dword)
+    first = _win_function(kernel32, "Thread32First", boolean, handle, ctypes.POINTER(ThreadEntry))
+    next_thread = _win_function(kernel32, "Thread32Next", boolean, handle, ctypes.POINTER(ThreadEntry))
+    open_thread = _win_function(kernel32, "OpenThread", handle, dword, boolean, dword)
+    resume = _win_function(kernel32, "ResumeThread", dword, handle)
+    close = _win_function(kernel32, "CloseHandle", boolean, handle)
+    threads = snapshot(0x04, 0)  # TH32CS_SNAPTHREAD
+    if threads == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        entry = ThreadEntry()
+        entry.size = ctypes.sizeof(entry)
+        found = first(threads, ctypes.byref(entry))
+        while found:
+            if entry.owner_pid == pid:
+                thread = open_thread(0x02, False, entry.thread_id)  # THREAD_SUSPEND_RESUME
+                if not thread:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    if resume(thread) == 0xFFFFFFFF:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                finally:
+                    close(thread)
+                return
+            entry.size = ctypes.sizeof(entry)
+            found = next_thread(threads, ctypes.byref(entry))
+        raise OSError(f"Could not find the primary thread of process {pid}")
+    finally:
+        close(threads)
+
+
+def _is_batch(path: str) -> bool:
+    return ntpath.splitext(path)[1].lower() in (".cmd", ".bat")
+
+
+def _windows_batch_command(cmd, env):
+    script = os.path.abspath(cmd[0])
+    if not stat.S_ISREG(os.stat(script).st_mode):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), script)
+    if any("\r" in arg or "\n" in arg for arg in cmd[1:]):
+        raise OSError(errno.EINVAL, "Windows batch arguments must be single-line")
+    # Keep metacharacters quoted both on entry and when the shim forwards %*.
+    # The Windows C runtime reads paired quotes as one literal quote and
+    # halves backslashes immediately before a quote.
+    def quote(arg):
+        escaped = re.sub(r'(\\*)("|\Z)', r'\1\1\2\2', arg)
+        return '"' + escaped + '"'
+
+    args = " ".join(quote(arg) for arg in cmd[1:])
+    # Expand the whole command once so percent signs inside its values stay literal.
+    env.update(AGENT_WORKER_BATCH_SCRIPT=script, AGENT_WORKER_BATCH_ARGS=args)
+    shell = env.get("COMSPEC") or os.path.join(env["SystemRoot"], "System32", "cmd.exe")
+    command = f'"{shell}" /d /s /v:off /c ""%AGENT_WORKER_BATCH_SCRIPT%" %AGENT_WORKER_BATCH_ARGS%"'
+    if len(f'"{script}" {args}'.encode("utf-16-le")) // 2 >= 8191:
+        raise OSError(errno.E2BIG, "Windows batch command exceeds the cmd.exe length limit")
+    return command, shell
+
+
+class _WindowsLaunchError(OSError):
+    pass
+
+
+def _popen_worker(cmd, **kwargs):
+    if not WINDOWS:
+        return subprocess.Popen(cmd, start_new_session=True, **kwargs), None
+    env = kwargs.get("env")
+    env = (os.environ if env is None else env).copy()
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    kwargs["env"] = env
+    if _is_batch(cmd[0]):
+        cwd = kwargs.get("cwd")
+        cwd = os.getcwd() if cwd is None else os.fspath(cwd)
+        if cwd.startswith(("\\\\", "//")):
+            raise _WindowsLaunchError(f"cmd.exe 不支持 UNC 工作目录: {cwd}")
+        cmd, kwargs["executable"] = _windows_batch_command(cmd, env)
+
+    try:
+        job = _WindowsJob()
+    except (OSError, AttributeError) as exc:
+        raise _WindowsLaunchError(f"无法创建 Windows Job Object: {exc}") from exc
+    # Assign before the CLI or a batch shim can spawn a child. Popen closes the
+    # initial thread handle, so reopen that thread by ID to resume it.
+    try:
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x04  # CREATE_SUSPENDED
+        proc = subprocess.Popen(cmd, creationflags=flags, **kwargs)
+        try:
+            job.attach(proc)
+            _resume_windows_process(proc.pid)
+        except BaseException as exc:
+            try:
+                proc.kill()
+                proc.wait()
+            finally:
+                for pipe in (proc.stdin, proc.stdout):
+                    if pipe is not None:
+                        pipe.close()
+            if isinstance(exc, OSError):
+                raise _WindowsLaunchError(f"无法在 Windows Job Object 中启动进程: {exc}") from exc
+            raise
+    except BaseException:
+        job.close()
+        raise
+    return proc, job
+
+
+def _terminate_tree(proc, job, force=False) -> None:
+    """Signal a Windows process group, or forcefully reclaim its descendants."""
+    if force:
+        job.close()
+        return
+    try:
+        proc.send_signal(signal.CTRL_BREAK_EVENT)
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+
+
+class _SelectorPipe:
+    def __init__(self, pipe):
+        self.fd = pipe.fileno()
+        os.set_blocking(self.fd, False)
+        self.selector = selectors.DefaultSelector()
+        try:
+            self.selector.register(pipe, selectors.EVENT_READ)
+        except BaseException:
+            self.selector.close()
+            raise
+
+    def pump(self, sink, wait: float) -> bool:
+        try:
+            self.selector.select(timeout=wait)
+        except (OSError, ValueError):
+            return True
+        for _ in range(16):
+            try:
+                chunk = os.read(self.fd, 65536)
+            except (BlockingIOError, InterruptedError):
+                return False
+            except OSError:
+                return True
+            if not chunk:
+                return True
+            sink.feed(chunk)
+        return False
+
+    def close(self) -> None:
+        self.selector.close()
+
+
+class _ThreadedPipe:
+    def __init__(self, pipe):
+        self.chunks = queue.Queue(maxsize=16)
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self._read, args=(pipe,), daemon=True)
+        self.thread.start()
+
+    def _enqueue(self, chunk: bytes) -> None:
+        while not self.stopped.is_set():
+            try:
+                self.chunks.put(chunk, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+
+    def _read(self, pipe) -> None:
+        # The reader owns the pipe. Closing it from the main thread can block
+        # behind a read if a descendant still holds the write end.
+        try:
+            with pipe:
+                fd = pipe.fileno()
+                while not self.stopped.is_set():
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    self._enqueue(chunk)
+        except OSError:
+            pass
+        finally:
+            self._enqueue(b"")
+
+    def pump(self, sink, wait: float) -> bool:
+        for _ in range(16):
+            try:
+                chunk = self.chunks.get(timeout=wait)
+            except queue.Empty:
+                return False
+            if not chunk:
+                return True
+            sink.feed(chunk)
+            wait = 0
+        return False
+
+    def close(self) -> None:
+        self.stopped.set()
+
+
 def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartbeat=None,
             select_timeout: float = 5.0, timeout=None, stderr_mode: str = "w") -> int:
     rc = 0
     start = time.monotonic()
     with ctx.stderr_file.open(stderr_mode, encoding="utf-8") as err_out:
         try:
-            proc = subprocess.Popen(
+            proc, job = _popen_worker(
                 cmd,
                 cwd=cwd,
                 stdin=subprocess.PIPE if feed_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=err_out,
-                start_new_session=True,
             )
-        except FileNotFoundError:
-            msg = f"❌ 找不到可执行文件 {cmd[0]}，请确认已安装并在 PATH 中"
-            err_out.write(msg + "\n")
-            print(msg, file=sys.stderr, flush=True)
-            ctx.missing_bin = True
-            return 127
-        except PermissionError as exc:
-            msg = f"❌ 无权限执行 {cmd[0]}: {exc}"
-            err_out.write(msg + "\n")
-            print(msg, file=sys.stderr, flush=True)
-            return 126
         except OSError as exc:
-            msg = f"❌ 启动失败 {cmd[0]}: {exc}"
+            if isinstance(exc, FileNotFoundError):
+                msg, rc = _missing_bin_message(cmd[0]), 127
+                ctx.missing_bin = True
+            elif isinstance(exc, PermissionError):
+                msg, rc = f"❌ 无权限执行 {cmd[0]}: {exc}", 126
+            else:
+                msg = f"❌ 启动失败 {cmd[0]}: {exc}"
+                rc = 2 if isinstance(exc, _WindowsLaunchError) else 127
             err_out.write(msg + "\n")
             print(msg, file=sys.stderr, flush=True)
-            return 127
+            return rc
 
         pgid = proc.pid
-        cancel = {"deadline": None, "killed": False}
-        timed_out = {"hit": False}
+        cancel_deadline = None
+        cancel_forwarded = False
+        killed = False
+        timed_out = False
+
+        def force_kill() -> None:
+            if WINDOWS:
+                _terminate_tree(proc, job, force=True)
+            else:
+                _killpg(pgid, signal.SIGKILL)
 
         def forward_sig(signum: int, _frame: object) -> None:
+            nonlocal cancel_deadline, killed
             ctx.canceled = True
             ctx.cancel_sig = int(signum)
-            if cancel["deadline"] is not None:
-                cancel["killed"] = True
-                _killpg(pgid, signal.SIGKILL)
-                return
-            cancel["deadline"] = time.monotonic() + CANCEL_GRACE
-            _killpg(pgid, signum)
+            if cancel_deadline is not None:
+                cancel_deadline = time.monotonic()
+                if not WINDOWS:
+                    killed = True
+                    force_kill()
+            else:
+                cancel_deadline = time.monotonic() + CANCEL_GRACE
+                if not WINDOWS:
+                    _killpg(pgid, signum)
 
         old_handlers = {}
-        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        for name in ("SIGINT", "SIGTERM", "SIGBREAK" if WINDOWS else "SIGHUP"):
+            sig = getattr(signal, name, None)
+            if sig is None:
+                continue
             try:
                 old_handlers[sig] = signal.signal(sig, forward_sig)
             except (ValueError, OSError):
                 pass
 
-        sel = None
-        eof = {"done": False}
+        reader = None
+        eof = False
         try:
-            sel = selectors.DefaultSelector()
             if feed_bytes is not None:
                 def feed_stdin() -> None:
                     assert proc.stdin is not None
@@ -573,45 +1036,29 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                 threading.Thread(target=feed_stdin, daemon=True).start()
 
             assert proc.stdout is not None
-            fd = proc.stdout.fileno()
-            os.set_blocking(fd, False)
-            sel.register(proc.stdout, selectors.EVENT_READ)
-
-            def pump() -> None:
-                for _ in range(16):
-                    if eof["done"]:
-                        return
-                    try:
-                        chunk = os.read(fd, 65536)
-                    except (BlockingIOError, InterruptedError):
-                        return
-                    except OSError:
-                        eof["done"] = True
-                        return
-                    if not chunk:
-                        eof["done"] = True
-                        return
-                    sink.feed(chunk)
+            reader = _ThreadedPipe(proc.stdout) if WINDOWS else _SelectorPipe(proc.stdout)
 
             drain_deadline = None
             while True:
                 now = time.monotonic()
-                if cancel["deadline"] is not None and not cancel["killed"] and now >= cancel["deadline"]:
-                    cancel["killed"] = True
-                    _killpg(pgid, signal.SIGKILL)
-                if timeout is not None and not timed_out["hit"] and (now - start) >= timeout:
-                    timed_out["hit"] = True
-                    _killpg(pgid, signal.SIGKILL)
+                if cancel_deadline is not None and not killed:
+                    if now >= cancel_deadline:
+                        killed = True
+                        force_kill()
+                    elif WINDOWS and not cancel_forwarded:
+                        cancel_forwarded = True
+                        _terminate_tree(proc, job)
+                if timeout is not None and not timed_out and (now - start) >= timeout:
+                    timed_out = True
+                    if not killed:
+                        force_kill()
+                        killed = WINDOWS
 
-                if not eof["done"]:
-                    try:
-                        # While draining after leader exit, poll the inherited pipe briefly.
-                        wait = 0.1 if drain_deadline is not None else min(select_timeout, 0.2)
-                        sel.select(timeout=wait)
-                    except (OSError, ValueError):
-                        eof["done"] = True
-                    else:
-                        pump()
+                if not eof:
+                    wait = min(select_timeout, 0.2)
+                    if drain_deadline is not None:
+                        wait = min(0.1, max(0.0, drain_deadline - now))
+                    eof = reader.pump(sink, wait)
                 else:
                     # stdout closed but the leader may still be running: keep polling.
                     time.sleep(0.05)
@@ -622,54 +1069,60 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                     heartbeat()
 
                 exited = proc.poll() is not None
-                if exited and eof["done"]:
+                if exited and eof:
                     break
-                if exited and not eof["done"]:
+                if exited:
                     # A grandchild inherited stdout: drain briefly, then stop waiting.
                     if drain_deadline is None:
                         drain_deadline = time.monotonic() + DRAIN_DEADLINE
                     elif time.monotonic() >= drain_deadline:
-                        eof["done"] = True
                         break
-                if timed_out["hit"] and exited:
+                if timed_out and exited:
                     break
 
             wrc = proc.wait()
-            rc = 124 if timed_out["hit"] else wrc
+            rc = 124 if timed_out else wrc
         finally:
             try:
                 try:
                     sink.finish()
                 except Exception:
                     pass
-                if sel is not None:
-                    sel.close()
+                if reader is not None:
+                    reader.close()
             finally:
                 try:
-                    # The leader may already be gone while a descendant is still running.
-                    _killpg(pgid, signal.SIGTERM)
-                    grace_until = time.monotonic() + 1.0
-                    while not cancel["killed"] and time.monotonic() < (cancel["deadline"] or grace_until):
-                        try:
-                            os.killpg(pgid, 0)
-                        except ProcessLookupError:
-                            break
-                        except PermissionError:
-                            pass
-                        time.sleep(0.05)
-                    _killpg(pgid, signal.SIGKILL)
+                    if WINDOWS:
+                        if not killed:
+                            force_kill()
+                    else:
+                        # The leader may already be gone while a descendant is still running.
+                        _killpg(pgid, signal.SIGTERM)
+                        grace_until = time.monotonic() + 1.0
+                        while not killed and time.monotonic() < (cancel_deadline or grace_until):
+                            try:
+                                os.killpg(pgid, 0)
+                            except ProcessLookupError:
+                                break
+                            except PermissionError:
+                                pass
+                            time.sleep(0.05)
+                        _killpg(pgid, signal.SIGKILL)
                     proc.wait()
                 finally:
-                    for sig, old in old_handlers.items():
-                        try:
-                            signal.signal(sig, old)
-                        except (ValueError, OSError):
-                            pass
-                    if proc.stdout is not None:
-                        try:
+                    try:
+                        if isinstance(reader, _ThreadedPipe):
+                            reader.thread.join(timeout=0.1)
+                        elif proc.stdout is not None:
                             proc.stdout.close()
-                        except OSError:
-                            pass
+                    except OSError:
+                        pass
+                    finally:
+                        for sig, old in old_handlers.items():
+                            try:
+                                signal.signal(sig, old)
+                            except (ValueError, OSError):
+                                pass
 
     if rc < 0:
         rc = 128 + abs(rc)
@@ -846,7 +1299,8 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
     backend = ctx.backend
-    bin_path = resolve_bin(backend)
+    cwd = ctx.repo if backend == "claude" else None
+    bin_path = resolve_bin(backend, cwd=cwd)
     if backend == "claude":
         cmd = [
             bin_path, "-p", "--verbose", "--output-format", "stream-json",
@@ -984,7 +1438,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         rc = execute(
             ctx,
             cmd,
-            cwd=ctx.repo if backend == "claude" else None,
+            cwd=cwd,
             feed_bytes=feed,
             sink=jsonl_sink(ev_out, handle_event),
             heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
@@ -998,7 +1452,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     rc = write_report(ctx, st["final_result_text"] or st["last_assistant_text"], rc, ui)
 
     if backend == "qoder" and ctx.stderr_file.exists():
-        for eline in ctx.stderr_file.read_text(errors="ignore").splitlines():
+        for eline in ctx.stderr_file.read_text(encoding="utf-8", errors="replace").splitlines():
             if "not available right now" in eline:
                 ui.status("⚠️", f"模型回退: {eline.strip()}")
 
@@ -1007,7 +1461,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
 def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
-    bin_path = resolve_bin("kimi")
+    bin_path = resolve_bin("kimi", cwd=None if a.fork is not None else ctx.repo)
 
     fork_ran = False
     resume_sid = ""
@@ -1048,19 +1502,14 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         ctx.sid_file.write_text(resume_sid + "\n", encoding="utf-8")
 
     full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n"
-    prompt_file = None
-    if len(full_prompt.encode("utf-8")) > KIMI_PROMPT_FILE_THRESHOLD:
-        prompt_file = ctx.out_dir / f".prompt.{os.getpid()}.md"
-        arg_prompt = f"Read all instructions from {prompt_file} and execute them."
-    else:
-        arg_prompt = full_prompt
+    use_prompt_file = (len(full_prompt.encode("utf-8")) > KIMI_PROMPT_FILE_THRESHOLD
+                       or (WINDOWS and _is_batch(bin_path)))
 
     cmd = [bin_path, "--output-format", "stream-json"]
     if resume_sid:
         cmd.extend(["-S", resume_sid])
     if ctx.model:
         cmd.extend(["-m", ctx.model])
-    cmd.extend(["-p", arg_prompt])
 
     st = {"steps": 0, "last_assistant_text": "", "is_error": False, "tool_seen": set()}
 
@@ -1096,9 +1545,9 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         elif think_txt.strip():
             ui.thought(think_txt)
 
-    try:
-        if prompt_file is not None:
-            write_private_text(prompt_file, full_prompt)
+    with (private_prompt(ctx, full_prompt, ".md") if use_prompt_file else contextlib.nullcontext()) as prompt_file:
+        arg_prompt = f"Read all instructions from {prompt_file} and execute them." if prompt_file else full_prompt
+        cmd.extend(["-p", arg_prompt])
         with ctx.events_file.open("w", encoding="utf-8") as ev_out:
             rc = execute(
                 ctx,
@@ -1108,9 +1557,6 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
                 stderr_mode="a" if fork_ran else "w",
             )
-    finally:
-        if prompt_file is not None:
-            prompt_file.unlink(missing_ok=True)
 
     if rc == 0 and st["is_error"]:
         rc = 1
@@ -1128,26 +1574,41 @@ def _resolve_devin_sid(conn: sqlite3.Connection, sid: str) -> str:
     return ""
 
 
+def _devin_db_path() -> pathlib.Path:
+    override = os.environ.get("AGENT_WORKER_DEVIN_DB") or os.environ.get("CLI_WORKER_DEVIN_DB")
+    if override:
+        return pathlib.Path(override).expanduser()
+    if WINDOWS:
+        for name in ("LOCALAPPDATA", "APPDATA"):
+            root = os.environ.get(name)
+            if root:
+                candidate = pathlib.Path(root) / "devin" / "cli" / "sessions.db"
+                if candidate.is_file():
+                    return candidate
+    return pathlib.Path("~/.local/share/devin/cli/sessions.db").expanduser()
+
+
+def sqlite_readonly_uri(path: pathlib.Path) -> str:
+    uri = path.as_uri()
+    if uri.startswith("file://") and not uri.startswith("file:///"):
+        # SQLite needs an empty authority, followed by the UNC path's two slashes.
+        uri = "file:////" + uri[len("file://"):]
+    return f"{uri}?mode=ro"
+
+
 def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
-    bin_path = resolve_bin("devin")
-    prompt_file = ctx.out_dir / f".prompt.{os.getpid()}.txt"
+    bin_path = resolve_bin("devin", cwd=ctx.repo)
     full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n"
-    prompt_refs = {str(prompt_file), f"@{prompt_file}"}
-    prompt_texts = {ctx.prompt.strip(), full_prompt.strip(), *prompt_refs}
 
     cmd = [bin_path, "--permission-mode", "dangerous", "--respect-workspace-trust", "false"]
     if ctx.model:
         cmd.extend(["--model", ctx.model])
     if a.resume is not None:
         cmd.extend(["-r", a.resume])
-    cmd.extend(["--prompt-file", str(prompt_file), "-p"])
 
-    db_path = pathlib.Path(
-        os.environ.get("AGENT_WORKER_DEVIN_DB")
-        or os.environ.get("CLI_WORKER_DEVIN_DB")
-        or os.path.expanduser("~/.local/share/devin/cli/sessions.db")
-    )
+    db_path = _devin_db_path()
+    db_uri = sqlite_readonly_uri(db_path.resolve()) if db_path.is_file() else None
     real_repo = os.path.realpath(ctx.repo)
     st = {
         "sid": a.resume or "", "steps": 0, "nodes_seen": set(), "tool_seen": set(),
@@ -1286,14 +1747,21 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             st["nodes_seen"].add(key)
 
     def poll_db(final: bool = False) -> None:
-        if st["ambiguous"] or not db_ready or not db_path.exists():
+        nonlocal db_path, db_uri
+        if st["ambiguous"] or not db_ready:
             return
         now = time.monotonic()
         if not final and (now - st["last_poll"]) < DEVIN_POLL_INTERVAL:
             return
         st["last_poll"] = now
+        if db_uri is None:
+            db_path = _devin_db_path()
+        if not db_path.is_file():
+            return
+        if db_uri is None:
+            db_uri = sqlite_readonly_uri(db_path.resolve())
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
         except sqlite3.Error as exc:
             if "locked" not in str(exc) and "busy" not in str(exc):
                 warn_db_once(exc)
@@ -1310,9 +1778,9 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             conn.close()
 
     db_ready = True
-    if db_path.exists():
+    if db_uri is not None:
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
             try:
                 conn.execute("BEGIN")
                 pre_sids = {str(r[0]) for r in conn.execute("SELECT id FROM sessions")}
@@ -1334,8 +1802,10 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         st["sid_written"] = True
 
     sink = RawSink()
-    try:
-        write_private_text(prompt_file, full_prompt)
+    with private_prompt(ctx, full_prompt, ".txt") as prompt_file:
+        prompt_refs = {str(prompt_file), f"@{prompt_file}"}
+        prompt_texts = {ctx.prompt.strip(), full_prompt.strip(), *prompt_refs}
+        cmd.extend(["--prompt-file", str(prompt_file), "-p"])
         with ctx.events_file.open("w", encoding="utf-8") as ev_out:
             launch_epoch = time.time() - 1.0
             rc = execute(
@@ -1349,8 +1819,6 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             )
             if not ctx.missing_bin:
                 poll_db(final=True)
-    finally:
-        prompt_file.unlink(missing_ok=True)
 
     raw_text = bytes(sink.data).decode("utf-8", errors="replace")
     rc = write_report(ctx, raw_text, rc, ui)
@@ -1363,7 +1831,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("backend", choices=BACKENDS, help="Worker backend to run")
     ap.add_argument("-C", "-w", "--cd", "--cwd", dest="repo", default=".", help="Target repository / working directory")
-    ap.add_argument("-d", "--out-dir", default="", help="Output temp dir (created under /tmp/worker.<backend>.XXXXXX if omitted)")
+    ap.add_argument("-d", "--out-dir", default="", help="Output directory (defaults to a new directory in the system temp folder)")
     ap.add_argument("-o", "--out-file", default="", help="Override final report path (defaults to <out-dir>/out.md)")
     ap.add_argument("-m", "--model", default="", help="Model (backend-aware defaults when omitted)")
     ap.add_argument("-e", "--effort", default="", help="Reasoning effort (backend-aware defaults when omitted)")
@@ -1387,24 +1855,66 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _windows_pipe_available(fd: int):
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    peek = _win_function(kernel32, "PeekNamedPipe", wintypes.BOOL, wintypes.HANDLE,
+                         ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
+                         ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p)
+    handle = msvcrt.get_osfhandle(fd)
+    available = wintypes.DWORD()
+
+    def bytes_ready():
+        if peek(handle, None, 0, None, ctypes.byref(available), None):
+            return available.value
+        return None  # EOF or a non-pipe handle
+
+    return bytes_ready
+
+
 def read_stdin_nonblocking() -> str:
     """Return non-whitespace prompt text if any is immediately available."""
     decode = codecs.getincrementaldecoder("utf-8")(errors="replace").decode
+    selector = None
     try:
         fd = sys.stdin.fileno()
         regular = stat.S_ISREG(os.fstat(fd).st_mode)
-        with selectors.DefaultSelector() as sel_in:
-            if not regular:
-                sel_in.register(fd, selectors.EVENT_READ)
-            while regular or sel_in.select(timeout=0.0):
-                chunk = os.read(fd, 4096)
-                if not chunk:
+        if not regular:
+            if WINDOWS:
+                bytes_ready = _windows_pipe_available(fd)
+            else:
+                selector = selectors.DefaultSelector()
+                selector.register(fd, selectors.EVENT_READ)
+        idle_deadline = 0.0
+        while True:
+            size = 4096
+            if selector is not None and not selector.select(timeout=0):
+                break
+            if WINDOWS and not regular:
+                available = bytes_ready()
+                if available is None:
                     break
-                text = decode(chunk)
-                if text.strip():
-                    return text
-    except OSError:
+                if not available:
+                    if time.monotonic() >= idle_deadline:
+                        break
+                    time.sleep(0.005)
+                    continue
+                size = min(size, available)
+            chunk = os.read(fd, size)
+            if not chunk:
+                break
+            text = decode(chunk)
+            if text.strip():
+                return text
+            # A Windows pipe writer may be waiting for space to send more.
+            if WINDOWS and not regular:
+                idle_deadline = time.monotonic() + 0.05
+    except (OSError, ValueError):
         pass
+    finally:
+        if selector is not None:
+            selector.close()
     return decode(b"", final=True)
 
 
@@ -1458,6 +1968,10 @@ def check_allowed_backend(ap: argparse.ArgumentParser, backend: str) -> None:
 
 
 def main() -> int:
+    if WINDOWS:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     ap = build_parser()
     args = ap.parse_intermixed_args()
     check_allowed_backend(ap, args.backend)
@@ -1550,6 +2064,14 @@ def main() -> int:
             rc, steps, cost = run_kimi(ctx, ui)
         else:
             rc, steps, cost = run_devin(ctx, ui)
+    except _BackendNotFound as exc:
+        rc = 127
+        log_error(ctx, _missing_bin_message(exc.filename), mode="w")
+        try:
+            ctx.events_file.write_text("", encoding="utf-8")
+        except OSError as clear_exc:
+            log_error(ctx, f"❌ 无法清空事件日志 {ctx.events_file}: {clear_exc}")
+        write_report(ctx, "", rc, ui)
     except OSError as exc:
         log_error(ctx, f"❌ 运行失败: {exc}")
     finally:

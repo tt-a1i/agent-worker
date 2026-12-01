@@ -28,41 +28,43 @@ description: >-
 
 ## 2. Core Commands (Live Progress + Clean Context)
 
-Resolve `<skill-dir>` to the directory containing this `SKILL.md`. Single entrypoint: `python3 "<skill-dir>/scripts/run_worker.py" <codex|claude|qoder|kimi|devin> ...`. It streams readable commentary, changed files, test cues, and 40s heartbeats to stdout while saving raw events to `"$d/events.jsonl"`, confirmed session ID to `"$d/sid"`, and the final report to `"$d/out.md"` (requires POSIX macOS/Linux).
+Resolve `<skill-dir>` to the directory containing this `SKILL.md`. Run `python3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on macOS or Linux, or `py -3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on Windows.
+
+The runner streams commentary, changed files, test cues, and 40-second heartbeats. Pass `-d` to choose the output directory, or omit it in Bash or PowerShell to use a new system temp directory. The directory holds `events.jsonl`, `stderr.log`, `sid` when confirmed, and `out.md` by default.
 
 - **Direct background process ownership**: launch each worker as its **own** native background tool call (e.g., Bash `run_in_background: true`). **Never** detach via subshell `(&)` + `while sleep` polling, and do **not** multiplex multiple concurrent workers via `&` + `wait` inside one shell script (which scrambles their live progress streams together).
-- On exit `0`, read only the report path printed in the summary (`"$d/out.md"` or the custom `-o` file). Inspect `"$d/stderr.log"` and `"$d/events.jsonl"` only on failure.
+- On exit `0`, read the exact report path printed in the summary. On failure, inspect the printed `stderr.log` path and the adjacent `events.jsonl`.
 
 ### Execute Task
 ```bash
-d=$(mktemp -d /tmp/worker.codex.XXXXXX)
-python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" -d "$d" -e "${effort:-medium}" <<'EOF'
+python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" <<'EOF'
 <goal, known repro/errors/paths, scoped verification expectations, and git stopping point>
 EOF
+```
+```powershell
+py -3 "<skill-dir>/scripts/run_worker.py" codex -C $repo 'Reproduce the issue, fix it, and run the affected tests. Leave changes uncommitted.'
 ```
 - Add `--skip-git-repo-check` only when `$repo` is outside Git; add `--ephemeral` only on `codex`/`claude`/`qoder` (never with `--resume`/`--fork`; `kimi`/`devin` reject it).
 
 ### Independent Plan / Diff Review
 ```bash
 # Codex supports native diff review (--base / --commit / --uncommitted reject a prompt):
-d2=$(mktemp -d /tmp/worker.review.XXXXXX)
-python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" -d "$d2" -o "$d2/review.md" --review --base "$base"
+python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --review --base "$base"
 
 # Plan critique (all backends) or diff review on claude/qoder/kimi/devin — use quoted <<'EOF':
-d3=$(mktemp -d /tmp/worker.review.XXXXXX)
-python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" -d "$d3" -o "$d3/review.md" --review <<'EOF'
+python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" --review <<'EOF'
 Read-only review. Inspect git diff <base>...HEAD (or verify the plan against the codebase) and report real bugs, regressions, and missing edge cases. Do not create or modify files, snapshots, or other artifacts.
 EOF
 ```
 
 ### Resume / Fork
 ```bash
-d2=$(mktemp -d /tmp/worker.resume.XXXXXX)  # fresh -d; reusing $d overwrites events/exit logs
-python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" -d "$d2" -o "$d2/fix.md" \
+# Set $d to the previous run's output directory. Omit -d for fresh logs.
+python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" \
   --resume "$(cat "$d/sid")" <<'EOF'
 <verified findings to fix and re-test; remind the worker to re-read files if edited externally>
 EOF
-# Branch an approach instead: `--fork "$(cat "$d/sid")"` with a fresh `-d` (supported on codex/claude/qoder/kimi).
+# Branch an approach with `--fork "$(cat "$d/sid")"` (codex/claude/qoder/kimi).
 ```
 
 ## 3. High-Leverage Guardrails
