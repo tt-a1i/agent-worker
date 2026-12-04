@@ -104,7 +104,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | `claude` | `sonnet` (`-e medium`) | `opus` (`-e high`) |
 | `qoder` | `DeepSeek-Flash` (`-e high`) | `DeepSeek-Flash` (`-e high`) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
-| `devin` | `-m` omitted → Devin's configured default | `-m sonnet\|opus\|codex` |
+| `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
 
 Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the user explicitly asks for it.
 

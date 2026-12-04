@@ -23,7 +23,7 @@ description: >-
   - `claude`: routine `sonnet` (`-e medium`); review `opus` (`-e high`).
   - `qoder`: default `DeepSeek-Flash` (`-e high`) for both routine and review tasks.
   - `kimi`: `-m` omitted → `~/.kimi-code/config.toml` `default_model` (or pass explicit `-m <alias>`).
-  - `devin`: `-m` omitted → Devin's configured default (or `-m sonnet|opus|codex`); `--fork` is unsupported.
+  - `devin`: default `swe-2-1-high` (or pass explicit `-m <model>`); `--fork` is unsupported.
   - **Launch directly without pre-start questionnaires**: pick sensible defaults and start immediately (briefly noting the chosen worker/model in your status update). Ask upfront **only** before using unrequested high-cost configurations (e.g., `opus` on long loops or accelerated tiers). Dial routine follow-ups back to routine defaults.
 
 ## 2. Core Commands (Live Progress + Clean Context)

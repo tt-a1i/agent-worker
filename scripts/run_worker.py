@@ -746,6 +746,8 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
                 args.effort or ("high" if is_review else "medium"))
     if backend == "qoder":
         return args.model or "DeepSeek-Flash", args.effort or "high"
+    if backend == "devin":
+        return args.model or "swe-2-1-high", ""
     return args.model or "", ""
 
 

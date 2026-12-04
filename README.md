@@ -104,7 +104,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | `claude` | `sonnet`（`-e medium`） | `opus`（`-e high`） |
 | `qoder` | `DeepSeek-Flash`（`-e high`） | `DeepSeek-Flash`（`-e high`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
-| `devin` | 省略 `-m` 时使用 Devin 已配置的默认模型 | `-m sonnet\|opus\|codex` |
+| `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
 
 Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultrafast`，除非用户明确要求。
 

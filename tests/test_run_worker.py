@@ -771,6 +771,27 @@ class WorkerTests(unittest.TestCase):
         argv = json.loads(argv_file.read_text())
         self.assertEqual(argv[argv.index("-m") + 1], "DeepSeek-Flash")
 
+    def test_devin_default_model_is_swe_2_1_high(self):
+        argv_file = self.dir / "devin-default-argv.json"
+        db = self.init_devin_db()
+        mock = self.write_mock("devin", 'print("ok", end="")')
+        proc, _ = self.run_cli(
+            "devin", mock, prompt="go",
+            env_extra={"MOCK_ARGV": str(argv_file), "AGENT_WORKER_DEVIN_DB": str(db)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("🚀 Devin · swe-2-1-high", proc.stdout)
+        argv = json.loads(argv_file.read_text())
+        self.assertEqual(argv[argv.index("--model") + 1], "swe-2-1-high")
+        proc2, _ = self.run_cli(
+            "devin", mock, "-m", "claude-opus-5-5-high", prompt="go",
+            env_extra={"MOCK_ARGV": str(argv_file), "AGENT_WORKER_DEVIN_DB": str(db)},
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn("🚀 Devin · claude-opus-5-5-high", proc2.stdout)
+        argv2 = json.loads(argv_file.read_text())
+        self.assertEqual(argv2[argv2.index("--model") + 1], "claude-opus-5-5-high")
+
     # ------------------------------------------------------------------- kimi
 
     def test_kimi_stream_tools_and_resume_hint(self):
@@ -968,7 +989,7 @@ class WorkerTests(unittest.TestCase):
         argv = json.loads(argv_file.read_text())
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dangerous")
         self.assertIn("--prompt-file", argv)
-        self.assertNotIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], "swe-2-1-high")
 
     def test_devin_stdout_fallback_strips_ansi_and_explains_why(self):
         for mode, reason in (("missing", "会话数据库不可用"), ("empty", "主链中未找到最终文本")):
