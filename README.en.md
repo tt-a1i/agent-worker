@@ -118,7 +118,7 @@ Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the use
 | `kimi` | ❌ | ✅ resolves the new session ID | ❌ user config retained | ❌ |
 | `devin` | ❌ | ❌ | ❌ user config retained | ❌ |
 
-`--ephemeral` exists only where the backend can truly disable persistence, and it is mutually exclusive with `--resume`/`--fork`; `kimi`/`devin` reject it up front. `sid` is written only after a new (or forked) session ID is confirmed. Devin reads events from `sessions.db`. For fresh runs, it can show live database events when the session identifies the prompt file. Otherwise it checks for a single matching session at the end. If attribution is ambiguous, the report still comes from Devin's stdout.
+`--ephemeral` is available on backends that can disable session persistence and is mutually exclusive with `--resume` and `--fork`. Kimi and Devin reject it at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
 
 Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to keep project and local settings while disabling unconfigured MCP servers.
 
@@ -132,45 +132,61 @@ python3 scripts/run_worker.py claude -C "$repo" -m sonnet -e medium <<'EOF'
 EOF
 ```
 
-### Independent plan or diff review
+### Review-and-Fix
+
+After single-branch implementation, hand the branch to a different or stronger model in normal writable mode. Ask it to fix confirmed bugs, edge-case regressions, missing tests, and repository check violations in place, then rerun affected checks. Have it report requirement or architecture ambiguities and large out-of-scope changes. Pass the review directly when there are no findings.
+
+### Read-only review
+
+Use `--review` for parallel multi-model reviews, plan critique, or a read-only final review. For custom prompts the runner forbids changes to files, snapshots, and temporary artifacts. Codex also uses a read-only sandbox for custom reviews. The other backends rely on the prompt instruction.
 
 ```bash
 # Codex native diff review
 python3 scripts/run_worker.py codex -C "$repo" --review --base main
 
-# Other backends: --review with a read-only prompt
+# Custom review prompt
 python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
-Inspect `git diff main...HEAD` and report real bugs, regressions, and missing edge cases. Do not create or modify files, snapshots, or other artifacts.
+Inspect `git diff main...HEAD` and report real bugs, regressions, and missing edge cases.
 EOF
 ```
 
 ### Resume and fork
 
+After plan review or parallel reviews, you can continue the session whose findings you accepted. If its output directory contains `sid` and the context is still lean, use the same backend and checkout to reduce repeated code reads. Omit `--review` and explicitly lift the earlier restriction in the new prompt. A custom Codex review keeps tool reads in that session. Native Codex diff review uses a separate reviewer and returns its findings to the parent session.
+
 ```bash
-# Set $d to the previous run's output directory. Omit -d for fresh logs.
-python3 scripts/run_worker.py codex -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
-Fix the verified findings below and re-run the checks...
+# Set $d to the chosen Qoder review's output directory. Omit -d for fresh logs.
+python3 scripts/run_worker.py qoder -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
+The previous read-only restriction is lifted. Fix the accepted findings in place and run the affected checks.
+<accepted findings and any files changed since the review>
 EOF
 
 # Branch a second approach (use the same backend that produced the sid)
-python3 scripts/run_worker.py codex -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
+python3 scripts/run_worker.py qoder -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
 Try an alternative implementation...
 EOF
 ```
 
 ## Output files
 
+Use `-d` to choose the output directory and `--output` (also `-o` or `--out-file`) to override the report path. Choose a path distinct from the other run files listed below. `--timeout <seconds>` accepts a positive number, stops the run at the deadline, and marks it as timed out.
+
 | File | Purpose |
 | --- | --- |
 | `out.md` | Final report (the only file to read on success) |
 | `events.jsonl` | Raw backend event stream |
-| `stderr.log` | Backend stderr (inspect on failure) |
+| `failure.md` | Failure summary (except when the backend binary is missing) with exit code, status, progress, session ID, log tail, and next step |
+| `stderr.log` | Backend stderr. Consult it and `events.jsonl` for more detail. |
 | `sid` | New session ID (written only after confirmation; for `--resume`/`--fork`) |
 | `exit` | Final exit code |
 
 The runner removes temporary prompt files when the run ends. On macOS and Linux it stores them in the output directory with mode `0600`. On Windows it stores them in a separate directory under the user's temp directory.
 
+After an isolated auth, connection, or provider failure, retry directly with `--include-user-config` for a read-only run or a write run that failed before any work or confirmed session. If a write run started work, even an unfinished tool call, or confirmed a session, read `failure.md` and inspect the checkout before deciding whether to `--resume`.
+
 ## Environment variables and local config
+
+Run `python3 scripts/run_worker.py --doctor` to check local configuration, CLI paths and versions, and Codex provider detection. Add a backend name, such as `--doctor codex`, to check one backend. The check requires no prompt or model call.
 
 | Variable / Config | Purpose |
 | --- | --- |
@@ -183,7 +199,7 @@ The runner removes temporary prompt files when the run ends. On macOS and Linux 
 
 For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi and Devin always keep user configuration.
 
-When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/config.toml`, using `~/.codex/config.toml` when `CODEX_HOME` is empty or unset. A top-level `model_provider` other than `openai` or a nonempty top-level `openai_base_url` keeps user configuration and adds a timeline notice. The runner still passes its reasoning effort, service tier, and concise reasoning summary settings explicitly. If an isolated run hits an auth, connection, or provider error, the failure summary suggests retrying with `--include-user-config`.
+When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). The `[profiles.<name>]` table selected by top-level `profile` can override the top-level `model_provider` and `openai_base_url`. The runner keeps user configuration and adds a timeline notice if the effective provider differs from `openai`, `openai_base_url` is nonempty, or `[model_providers.openai]` overrides settings such as `base_url` or `env_key`. The runner still explicitly sets reasoning effort, service tier, and a concise reasoning summary.
 
 ## Tests
 

@@ -118,7 +118,7 @@ Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultraf
 | `kimi` | ❌ | ✅ 自动解析新会话 ID | ❌ 沿用用户配置 | ❌ |
 | `devin` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
 
-`--ephemeral` 只在能真正关闭持久化的后端生效，且与 `--resume`/`--fork` 互斥。`kimi`/`devin` 会在启动前直接拒绝。`sid` 在确认新会话（或分叉后的新 ID）后写入。Devin 从 `sessions.db` 读取事件。新会话记录了本次运行的提示词文件时，运行器可实时显示数据库事件，否则会在结束时检查是否有唯一匹配的会话。无法确定事件归属时，仍会保存 Devin 的 stdout 作为报告。
+`--ephemeral` 只在能真正关闭持久化的后端生效，且与 `--resume`/`--fork` 互斥。`kimi`/`devin` 会在启动前直接拒绝。Devin 从 `sessions.db` 读取事件，优先保存已确认会话主链中本轮的最终答复。数据库不可用、本轮归属不清或缺少最终文本时，改用清理过 ANSI 控制序列的 stdout，并记录原因。
 
 Claude 和 Qoder 通过 `--setting-sources project,local --strict-mcp-config` 保留项目和本地设置，禁用未配置的 MCP 服务器。
 
@@ -132,45 +132,61 @@ python3 scripts/run_worker.py claude -C "$repo" -m sonnet -e medium <<'EOF'
 EOF
 ```
 
-### 独立评审（计划或 diff）
+### 审查并就地修复（Review-and-Fix）
+
+单分支实现完成后，默认交给不同或更强的模型，在普通可写模式下运行。请它就地修复已确认的 bug、边界回归、缺失测试和仓库检查违规，并重跑受影响的检查。需求或架构歧义、超范围大改只报告。没有问题就直接通过。
+
+### 只读评审
+
+用 `--review` 并行请多个模型独立审查、评审方案，或在发版前做只读终审。运行器会在自定义提示词中禁止修改文件、快照和临时产物。Codex 还为自定义评审启用只读沙箱，其余后端依靠提示词传达约束。
 
 ```bash
 # Codex 原生 diff 评审
 python3 scripts/run_worker.py codex -C "$repo" --review --base main
 
-# 其它后端：--review + 只读提示词
+# 自定义评审提示词
 python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
-检查 `git diff main...HEAD`，报告真实缺陷、回归和缺失边界。请勿创建或修改文件、快照及其他产物。
+检查 `git diff main...HEAD`，报告真实缺陷、回归和缺失边界。
 EOF
 ```
 
 ### 续跑与分叉
 
+方案评审结束，或多模型并行审查后选定了一份结论，如果该轮输出目录中已有 `sid`，且上下文仍然精简，可以用同一后端在同一工作区直接续跑，减少重复读代码。续跑时省略 `--review`，并在新提示词中明确解除上轮只读限制。Codex 自定义评审会保留工具读取记录。Codex 原生 diff 评审在独立审查线程中运行，续跑的主会话可复用其结论。
+
 ```bash
-# 将 $d 设为上次运行的输出目录，本次省略 -d 以生成新的日志。
-python3 scripts/run_worker.py codex -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
-修复以下已确认问题并重新验证……
+# 将 $d 设为被采纳的 Qoder 评审的输出目录，本次省略 -d 以生成新的日志。
+python3 scripts/run_worker.py qoder -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
+解除上轮只读限制，转为可写修复。请就地修复以下已采纳的问题，并运行受影响的验证。
+<列出已采纳的问题，以及评审后改动过的文件>
 EOF
 
 # 分叉出另一条路线（后端需与取得 sid 的后端一致）
-python3 scripts/run_worker.py codex -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
+python3 scripts/run_worker.py qoder -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
 尝试另一种实现方案……
 EOF
 ```
 
 ## 输出文件
 
+用 `-d` 指定输出目录，用 `--output`（同 `-o`、`--out-file`）覆盖报告路径。报告路径须与下表中的其他运行记录分开。`--timeout <秒数>` 接受正数，达到时限时终止运行并标记为超时。
+
 | 文件 | 说明 |
 | --- | --- |
 | `out.md` | 最终报告（成功时只需读它） |
 | `events.jsonl` | 后端原始事件流 |
-| `stderr.log` | 后端 stderr（失败时查看） |
+| `failure.md` | 失败摘要（缺失后端二进制时除外），含退出码、状态、进度、会话 ID、日志尾部和下一步 |
+| `stderr.log` | 后端 stderr，深入排查时与 `events.jsonl` 一起查看 |
 | `sid` | 新会话 ID（仅在确认后写入，用于 `--resume`/`--fork`） |
 | `exit` | 最终退出码 |
 
 运行结束后会删除临时提示词文件。macOS 和 Linux 将文件保存在输出目录中，权限为 `0600`。Windows 将文件保存在用户临时目录下的独立目录中。
 
+隔离模式若遇到认证、连接或 provider 错误，只读任务或尚未开始工作且未确认会话的写任务可以直接加 `--include-user-config` 重试。写任务已有进度（包括已启动但未完成的工具调用）或已确认会话时，先读 `failure.md` 并检查工作区，再决定是否 `--resume`。
+
 ## 环境变量与本地配置
+
+运行 `python3 scripts/run_worker.py --doctor` 检查本机配置、CLI 路径与版本，以及 Codex provider 检测结果。加上后端名（如 `--doctor codex`）可单独检查。自检无需提示词，也不调用模型。
 
 | 变量 / 配置 | 作用 |
 | --- | --- |
@@ -183,7 +199,7 @@ EOF
 
 单次运行可用 `--include-user-config` 保留用户配置，或用 `--ignore-user-config` 强制隔离。这两个选项互斥，优先级高于环境变量和配置文件。配置文件中，`"include_user_config": true` 保留所有后端的用户配置，`false` 强制隔离并关闭自动检测，`["codex", "claude"]` 为列出的后端保留用户配置。未列出的 Codex 仍可触发自动检测。Kimi 和 Devin 始终保留用户配置。
 
-当没有显式设置 Codex 的配置模式时，运行器检查 `$CODEX_HOME/config.toml`（`CODEX_HOME` 为空或未设置时使用 `~/.codex/config.toml`）。顶层 `model_provider` 指定非 `openai` 的 provider，或顶层 `openai_base_url` 为非空字符串时，运行器会在时间线上提示已自动保留用户配置，并继续显式设置推理力度、服务档位和简洁推理摘要。隔离运行遇到认证、连接或 provider 错误时，日志路径下方会提示用 `--include-user-config` 重试。
+当没有显式设置 Codex 的配置模式时，运行器检查 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。顶层 `profile` 选中的 `[profiles.<name>]` 可以覆盖顶层的 `model_provider` 和 `openai_base_url`。生效配置若指定非 `openai` 的 provider、非空 `openai_base_url`，或在 `[model_providers.openai]` 中覆盖 `base_url`、`env_key` 等设置，运行器会提示已自动保留用户配置，并继续显式设置推理力度、服务档位和简洁推理摘要。
 
 ## 测试
 

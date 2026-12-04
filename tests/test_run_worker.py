@@ -279,24 +279,26 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2)
         self.assertIn("not allowed with argument --include-user-config", proc.stderr)
 
-    def test_codex_review_base_native(self):
+    def test_codex_fixed_reviews_keep_native_target_and_empty_stdin(self):
         argv_file = self.dir / "codex-review-argv.json"
         mock = self.write_mock("codex", """
-            for ev in [
-                {"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "native review"}},
-                {"type": "turn.completed"},
-            ]:
-                print(json.dumps(ev), flush=True)
+            assert sys.stdin.buffer.read() == b""
+            print(json.dumps({"type": "thread.started", "thread_id": "native-sid"}))
+            print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "native review"}}))
         """)
-        proc, outdir = self.run_cli("codex", mock, "--base", "main", env_extra={"MOCK_ARGV": str(argv_file)})
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(self.read(outdir, "out.md"), "native review")
-        self.assertIn("🚀 Codex · default (high · review)", proc.stdout)
-        argv = json.loads(argv_file.read_text())
-        self.assertIn("review", argv)
-        self.assertEqual(argv[argv.index("--base") + 1], "main")
+        for target in (("--base", "main"), ("--commit", "abc123"), ("--uncommitted",)):
+            with self.subTest(target=target):
+                proc, outdir = self.run_cli("codex", mock, "--review", *target, env_extra={"MOCK_ARGV": str(argv_file)})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.read(outdir, "out.md"), "native review")
+                self.assertEqual(self.read(outdir, "sid").strip(), "native-sid")
+                self.assertIn("🚀 Codex · default (high · review)", proc.stdout)
+                argv = json.loads(argv_file.read_text())
+                self.assertIn("review", argv)
+                self.assertEqual(argv[-len(target):], list(target))
+                self.assertNotIn("-", argv)
 
-    def test_codex_review_with_prompt_uses_stdin_dash(self):
+    def test_codex_custom_review_runs_in_the_resumable_thread_with_read_only_sandbox(self):
         argv_file = self.dir / "codex-review-prompt-argv.json"
         mock = self.write_mock("codex", """
             print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "reviewed"}}), flush=True)
@@ -307,7 +309,135 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.read(outdir, "out.md"), "reviewed")
         argv = json.loads(argv_file.read_text())
         self.assertEqual(argv[-1], "-")
+        self.assertNotIn("review", argv)
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertIn("model_reasoning_effort=high", argv)
+
+    def test_review_then_resume_uses_confirmed_sid_and_switches_prompt_on_all_backends(self):
+        review_hint = "这是只读审查。"
+        progress_hint = "工具调用之间的过渡进度说明"
+        for backend in ("codex", "claude", "qoder", "kimi", "devin"):
+            with self.subTest(backend=backend):
+                prompt_file = self.path("received-prompt")
+                argv_file = self.path("received-argv")
+                db_path = self.init_devin_db() if backend == "devin" else self.dir / "unused.db"
+                mock = self.write_mock(backend, f"""
+                    backend = {backend!r}
+                    argv = sys.argv[1:]
+                    if "--prompt-file" in argv:
+                        with open(argv[argv.index("--prompt-file") + 1], encoding="utf-8") as fh:
+                            prompt = fh.read()
+                    elif backend == "kimi":
+                        prompt = argv[argv.index("-p") + 1]
+                        if prompt.startswith("Read all instructions from "):
+                            path = prompt.split(" from ", 1)[1].rsplit(" and execute", 1)[0]
+                            with open(path, encoding="utf-8") as fh:
+                                prompt = fh.read()
+                    else:
+                        prompt = sys.stdin.buffer.read().decode("utf-8")
+                    with open(os.environ["MOCK_PROMPT_COPY"], "w", encoding="utf-8") as fh:
+                        fh.write(prompt)
+
+                    sid = "review-sid"
+                    if backend == "devin":
+                        ref = "@" + argv[argv.index("--prompt-file") + 1]
+                        with sqlite3.connect(os.environ["AGENT_WORKER_DEVIN_DB"]) as db:
+                            row = db.execute("SELECT main_chain_id FROM sessions WHERE id=?", (sid,)).fetchone()
+                            user, answer = ("u2", "a2") if row else ("u1", "a1")
+                            db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?,?)",
+                                       (sid, os.path.realpath(os.getcwd()), time.time(), answer))
+                            db.executemany("INSERT INTO message_nodes VALUES (?,?,?,?)", [
+                                (user, row[0] if row else None, sid, json.dumps({{"role": "user", "content": ref}})),
+                                (answer, user, sid, json.dumps({{"role": "assistant", "content": "ok"}})),
+                            ])
+                    elif backend == "codex":
+                        print(json.dumps({{"type": "thread.started", "thread_id": sid}}))
+                    elif backend == "kimi":
+                        print(json.dumps({{"type": "session.resume_hint", "role": "meta", "session_id": sid}}))
+                    else:
+                        print(json.dumps({{"type": "result", "session_id": sid, "result": "ok"}}))
+                """)
+                env = {
+                    "MOCK_PROMPT_COPY": str(prompt_file), "MOCK_ARGV": str(argv_file),
+                    "AGENT_WORKER_DEVIN_DB": str(db_path),
+                }
+                proc, outdir = self.run_cli(backend, mock, "--review", prompt="please review", env_extra=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                sid = self.read(outdir, "sid").strip()
+                self.assertEqual(sid, "review-sid")
+                prompt = prompt_file.read_text(encoding="utf-8")
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                for text in ("please review", review_hint, "禁止创建、修改或删除", "快照或临时产物"):
+                    self.assertIn(text, prompt)
+                if backend in ("claude", "qoder"):
+                    self.assertNotIn(progress_hint, prompt)
+                    self.assertEqual(sum(arg.count(progress_hint) for arg in argv), 1)
+                if backend == "kimi":
+                    self.assertEqual(prompt.count(progress_hint), 1)
+
+                fix = "解除上轮只读限制，转为可写修复并运行受影响验证。"
+                proc, resumed = self.run_cli(backend, mock, "--resume", sid, prompt=fix, env_extra=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.read(resumed, "sid").strip(), sid)
+                prompt = prompt_file.read_text(encoding="utf-8")
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertIn(fix, prompt)
+                self.assertNotIn(review_hint, prompt + " ".join(argv))
+                if backend == "codex":
+                    self.assertIn("resume", argv)
+                    self.assertNotIn("review", argv)
+                    self.assertNotIn("--sandbox", argv)
+                    self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
+                    self.assertEqual(argv[-2:], [sid, "-"])
+                else:
+                    flag = "-S" if backend == "kimi" else "-r"
+                    self.assertEqual(argv[argv.index(flag) + 1], sid)
+                if backend in ("claude", "qoder"):
+                    self.assertNotIn(progress_hint, prompt)
+                    self.assertEqual(sum(arg.count(progress_hint) for arg in argv), 1)
+
+    def test_doctor_probes_only_versions_and_keeps_checkout_untouched(self):
+        config = self.dir / "config.json"
+        config.write_text('{"allowed_backends":["codex"], "include_user_config":false}', encoding="utf-8")
+        (self.codex_home / "config.toml").write_text(
+            '[model_providers.openai]\nenv_key = "PRIVATE_ENV_VAR"\n', encoding="utf-8",
+        )
+        mock = self.write_mock("codex", """
+            assert sys.argv[1:] == ["--version"]
+            print("mock-codex 1.2.3")
+        """)
+        outdir = self.path("doctor-output")
+        argv_file = self.path("doctor-argv")
+        env = self.env_for("codex", mock, {"AGENT_WORKER_CONFIG": str(config), "MOCK_ARGV": str(argv_file)})
+        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN"):
+            env[f"AGENT_WORKER_{backend}_BIN"] = str(self.dir / f"absent-{backend}")
+        for flags in ([], ["codex"], ["claude"]):
+            with self.subTest(flags=flags):
+                proc = subprocess.run(
+                    [sys.executable, str(SCRIPT), "--doctor", *flags, "-d", str(outdir)],
+                    input="", capture_output=True, encoding="utf-8", env=env, cwd=self.repo, timeout=10,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn("Python ", proc.stdout)
+                self.assertIn(str(config), proc.stdout)
+                self.assertIn("allowed_backends: codex", proc.stdout)
+                self.assertFalse(outdir.exists())
+                self.assertEqual(list(self.repo.iterdir()), [])
+                if flags != ["claude"]:
+                    self.assertIn("include_user_config: 隔离", proc.stdout)
+                    self.assertIn("model_providers.openai", proc.stdout)
+                    self.assertNotIn("PRIVATE_ENV_VAR", proc.stdout)
+                    self.assertIn(str(mock), proc.stdout)
+                    self.assertIn("mock-codex 1.2.3", proc.stdout)
+                    self.assertEqual(json.loads(argv_file.read_text(encoding="utf-8")), ["--version"])
+                if flags != ["codex"]:
+                    self.assertIn("Claude · 已禁用", proc.stdout)
+                    self.assertIn("请安装 Claude CLI", proc.stdout)
+                    self.assertIn("AGENT_WORKER_CLAUDE_BIN", proc.stdout)
+                else:
+                    self.assertNotIn("Claude ·", proc.stdout)
 
     def test_codex_turn_failed_forces_nonzero(self):
         mock = self.write_mock("codex", """
@@ -337,14 +467,15 @@ class WorkerTests(unittest.TestCase):
         mock = self.write_mock("codex", "sys.exit(3)\n")
         proc, outdir = self.run_cli("codex", mock, "--heartbeat", "0", prompt="do it")
         self.assertEqual(proc.returncode, 3, proc.stderr)
-        header, rule, summary, log = proc.stdout.splitlines()
+        header, rule, summary, failure, log, _ = proc.stdout.splitlines()
         self.assertEqual(header, "🚀 Codex · default (medium) · repo")
         self.assertEqual(rule, "─" * 50)
         self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ❌ 失败 \(exit 3\) · 0 步$")
+        self.assertEqual(failure, f"      │    失败摘要: {outdir / 'failure.md'}")
         self.assertEqual(log, f"      │    日志: {outdir / 'stderr.log'}")
 
     def test_isolated_auth_or_connection_failure_suggests_using_user_config(self):
-        hint = "      │    提示: 当前为隔离模式；若使用中转或自定义配置，请加 --include-user-config 重试"
+        hint = "请加 --include-user-config 重试"
         for backend, body, rc in (
             ("codex", 'print(json.dumps({"type": "turn.failed", "error": {"message": "HTTP 401"}}))\n', 1),
             ("claude", 'print(json.dumps({"type": "result", "is_error": True, "subtype": "error_during_execution", '
@@ -357,9 +488,134 @@ class WorkerTests(unittest.TestCase):
                     proc, outdir = self.run_cli(backend, mock, *flags, prompt="go")
                     self.assertEqual(proc.returncode, rc, proc.stderr)
                     self.assertEqual(self.read(outdir, "exit").strip(), str(rc))
-                    log = f"      │    日志: {outdir / 'stderr.log'}"
-                    self.assertTrue(proc.stdout.endswith(log + "\n" if flags else f"{log}\n{hint}\n"))
                     self.assertEqual(proc.stdout.count(hint), 0 if flags else 1)
+                    self.assertEqual(self.read(outdir, "failure.md").count(hint), 0 if flags else 1)
+
+    def test_isolated_write_failure_checks_checkout_before_resume(self):
+        for flags, event, review, can_retry, can_resume in (
+            ((), {"type": "thread.started", "thread_id": "confirmed"}, False, False, True),
+            (("--ephemeral",), {"type": "thread.started", "thread_id": "confirmed"}, False, False, False),
+            ((), {"type": "item.completed", "item": {"type": "file_change"}}, False, False, False),
+            ((), {"type": "item.started", "item": {"type": "command_execution"}}, False, False, False),
+            ((), {"type": "thread.started", "thread_id": "confirmed"}, True, True, False),
+        ):
+            with self.subTest(flags=flags, event=event, review=review):
+                mock = self.write_mock("codex", f"""
+                    print(json.dumps({event!r}))
+                    print(json.dumps({{"type": "turn.failed", "error": {{"message": "HTTP 403"}}}}))
+                """)
+                proc, outdir = self.run_cli("codex", mock, *flags, *(("--review",) if review else ()), prompt="go")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual("--include-user-config" in proc.stdout, can_retry)
+                self.assertEqual("--resume" in proc.stdout, can_resume)
+                self.assertEqual("先检查工作区改动" in proc.stdout, not review)
+                report = self.read(outdir, "failure.md")
+                self.assertIn("turn.failed: HTTP 403", report)
+                self.assertIn(f"SID: {event.get('thread_id', '（无）')}", report)
+
+    def test_retry_uses_final_error_and_recognizes_assistant_progress(self):
+        for backend, events, action in (
+            ("codex", [{"type": "error", "message": "HTTP 401"},
+                       {"type": "turn.failed", "error": {"message": "out of memory"}}], "解决失败原因"),
+            ("claude", [{"type": "assistant", "message": {"content": [{"type": "text", "text": "working"}]}},
+                        {"type": "result", "is_error": True, "result": "authentication_failed"}], "先检查工作区"),
+            ("qoder", [{"type": "tool_progress"},
+                       {"type": "result", "is_error": True, "result": "missing API key"}], "先检查工作区"),
+        ):
+            with self.subTest(backend=backend):
+                mock = self.write_mock(backend, f"for event in {events!r}:\n    print(json.dumps(event))\n")
+                proc, outdir = self.run_cli(backend, mock, prompt="go")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(action, self.read(outdir, "failure.md"))
+                self.assertNotIn("--include-user-config", proc.stdout)
+
+    def test_failure_summary_limits_multiline_status_and_invalid_utf8(self):
+        mock = self.write_mock("codex", """
+            print(json.dumps({"type": "turn.failed", "error": {"message": ("😏\\n" * 3000) + "last status"}}))
+            sys.stderr.buffer.write((b"\\xff\\n" * 5000) + b"last line")
+        """)
+        proc, outdir = self.run_cli("codex", mock, prompt="go")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        report = self.read(outdir, "failure.md")
+        self.assertLess(len(report.encode("utf-8")), 6000)
+        self.assertIn("last status", report)
+        self.assertIn("last line", report)
+
+    def test_failure_summary_is_bounded_and_ignores_generic_test_errors(self):
+        mock = self.write_mock("codex", """
+            print("first line", file=sys.stderr)
+            print("large output " * 1000, file=sys.stderr)
+            print("\\x1b[31mtest failure: provider connection pool timeout (case 401)\\x1b[0m", file=sys.stderr)
+            sys.exit(4)
+        """)
+        proc, outdir = self.run_cli("codex", mock, prompt="go")
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        report = self.read(outdir, "failure.md")
+        self.assertNotIn("--include-user-config", proc.stdout + report)
+        self.assertNotIn("first line", report)
+        self.assertNotIn("\x1b", report)
+        self.assertIn("provider connection pool timeout", report)
+        self.assertIn("退出码: 4", report)
+        self.assertIn("超时: 否", report)
+        self.assertRegex(report, r"耗时: \d\d:\d\d")
+        self.assertLess(len(report.encode("utf-8")), 5000)
+
+    def test_doctor_reaps_background_process_after_success(self):
+        pid_file = self.dir / "doctor-child.pid"
+        mock = self.write_mock("codex", f"""
+            assert sys.argv[1:] == ["--version"]
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            with open({str(pid_file)!r}, "w") as fh:
+                fh.write(str(child.pid))
+            print("mock-codex 1.2.3")
+        """)
+        proc = self.run_argv("codex", mock, ["--doctor"], timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("mock-codex 1.2.3", proc.stdout)
+        pid = int(pid_file.read_text())
+        try:
+            self.assert_pid_reaped(pid)
+        finally:
+            if self._pid_alive(pid):
+                os.kill(pid, signal.SIGTERM)
+
+    def test_timeout_distinguishes_runner_deadline_from_child_exit_124(self):
+        mock = self.write_mock("claude", "time.sleep(10)\n")
+        proc, outdir = self.run_cli("claude", mock, "--timeout", "0.4", prompt="go", timeout=6)
+        self.assertEqual(proc.returncode, 124, proc.stderr)
+        self.assertIn("超时 (exit 124)", proc.stdout)
+        self.assertIn("超时: 是", self.read(outdir, "failure.md"))
+        mock = self.write_mock("claude", "sys.exit(124)\n")
+        proc, outdir = self.run_cli("claude", mock, "--timeout", "10", prompt="go")
+        self.assertEqual(proc.returncode, 124, proc.stderr)
+        self.assertIn("失败 (exit 124)", proc.stdout)
+        self.assertIn("超时: 否", self.read(outdir, "failure.md"))
+
+    def test_timeout_rejects_nonpositive_and_nonfinite_values(self):
+        for timeout in ("0", "-1", "inf", "nan"):
+            with self.subTest(timeout=timeout):
+                proc, outdir = self.run_cli("codex", self.dir / "unused", f"--timeout={timeout}", prompt="go")
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn("finite number of seconds greater than zero", proc.stderr)
+                self.assertFalse(outdir.exists())
+
+    def test_kimi_fork_and_task_share_the_run_timeout(self):
+        mock = self.write_mock("kimi", """
+            if sys.argv[1] == "fork":
+                time.sleep(0.7)
+                print("Forked to session_new")
+            else:
+                time.sleep(1.7)
+                print(json.dumps({"role": "assistant", "content": "done"}))
+        """)
+        proc, outdir = self.run_cli("kimi", mock, "--fork", "old", "--timeout", "2", prompt="go", timeout=10)
+        self.assertEqual(proc.returncode, 124, proc.stderr)
+        self.assertEqual(self.read(outdir, "sid").strip(), "session_new")
+        self.assertIn("超时: 是", self.read(outdir, "failure.md"))
+        self.assertIn("--resume", proc.stdout)
 
     def test_codex_stale_out_dir_is_not_reused(self):
         outdir = self.path("reused")
@@ -566,17 +822,22 @@ class WorkerTests(unittest.TestCase):
 
     def test_kimi_fork_failure_preserves_exit_and_logs(self):
         mock = self.write_mock("kimi", """
-            if "fork" in sys.argv:
-                print("fatal: cannot fork", file=sys.stderr, flush=True)
-                sys.exit(23)
+            assert sys.argv[1] == "fork"
+            print("fatal: cannot fork", file=sys.stderr, flush=True)
+            sys.exit(int(os.environ["MOCK_EXIT"]))
         """)
-        proc, outdir = self.run_cli("kimi", mock, "--fork", "session_old", prompt="continue")
-        self.assertEqual(proc.returncode, 23, proc.stderr)
-        self.assertEqual(self.read(outdir, "exit").strip(), "23")
-        log = self.read(outdir, "stderr.log")
-        self.assertIn("fatal: cannot fork", log)
-        self.assertIn("Kimi fork 失败", log)
-        self.assertFalse((outdir / "sid").exists())
+        for exit_code in (23, 124):
+            with self.subTest(exit_code=exit_code):
+                proc, outdir = self.run_cli(
+                    "kimi", mock, "--fork", "session_old", prompt="continue", env_extra={"MOCK_EXIT": str(exit_code)},
+                )
+                self.assertEqual(proc.returncode, exit_code, proc.stderr)
+                self.assertEqual(self.read(outdir, "exit").strip(), str(exit_code))
+                log = self.read(outdir, "stderr.log")
+                self.assertIn("fatal: cannot fork", log)
+                self.assertIn("Kimi fork 失败", log)
+                self.assertIn("超时: 否", self.read(outdir, "failure.md"))
+                self.assertFalse((outdir / "sid").exists())
 
     def test_kimi_large_prompt_uses_file(self):
         copy_file = self.dir / "kimi-prompt-copy.md"
@@ -631,7 +892,7 @@ class WorkerTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ devin
 
-    def test_devin_sqlite_polling_and_raw_stdout(self):
+    def test_devin_prefers_latest_sqlite_main_chain_report_over_stdout(self):
         db = self.init_devin_db()
         outdir = self.path("devin-out")
         argv_file = self.dir / "devin-argv.json"
@@ -655,7 +916,23 @@ class WorkerTests(unittest.TestCase):
                 time.sleep(0.02)
             assert os.path.exists(sid_path), "prompt-file reference did not confirm the session live"
             db.execute("INSERT INTO message_nodes VALUES (?,?,?,?)", ("n2", "n1", "sess-devin", {node2!r}))
-            db.execute("UPDATE sessions SET main_chain_id = ? WHERE id = ?", ("n2", "sess-devin"))
+            for key, parent, content in (
+                ("previous", "n2", "previous answer"),
+                ("final", "previous", [{{"type": "thinking", "thinking": "private"}},
+                                       {{"type": "text", "text": "\\x1b[31mDB answer\\x1b[0m"}}, "\\nsecond line",
+                                       {{"type": "text", "text": None}}]),
+                ("after", "final", "   "),
+                ("branch", "n2", "discarded branch answer"),
+            ):
+                message = json.dumps({{"role": "assistant", "content": content}})
+                db.execute("INSERT INTO message_nodes VALUES (?,?,?,?)", (key, parent, "sess-devin", message))
+            for key, parent, message in (
+                ("comment", "after", {{"role": "assistant", "content": "commentary", "phase": "commentary"}}),
+                ("context", "comment", {{"role": "user", "content": "injected model context",
+                                          "metadata": {{"is_user_input": None}}}}),
+            ):
+                db.execute("INSERT INTO message_nodes VALUES (?,?,?,?)", (key, parent, "sess-devin", json.dumps(message)))
+            db.execute("UPDATE sessions SET main_chain_id = ? WHERE id = ?", ("context", "sess-devin"))
             db.commit()
             db.close()
             sys.stdout.buffer.write(b"devin final\\r\\nsecond line")
@@ -675,11 +952,13 @@ class WorkerTests(unittest.TestCase):
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual((outdir / "out.md").read_bytes(), b"devin final\r\nsecond line")
+        self.assertEqual((outdir / "out.md").read_bytes(), b"DB answer\nsecond line")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-devin")
         events = self.read(outdir, "events.jsonl")
         self.assertIn("a.py", events)
         self.assertIn("b.py", events)
+        self.assertNotIn("discarded branch answer", events)
+        self.assertNotIn("回退", proc.stderr)
         self.assertIn("💬 检查中", proc.stdout)
         self.assertIn("✏️ a.py", proc.stdout)
         self.assertIn("✏️ b.py", proc.stdout)
@@ -690,6 +969,30 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dangerous")
         self.assertIn("--prompt-file", argv)
         self.assertNotIn("--model", argv)
+
+    def test_devin_stdout_fallback_strips_ansi_and_explains_why(self):
+        for mode, reason in (("missing", "会话数据库不可用"), ("empty", "主链中未找到最终文本")):
+            with self.subTest(mode=mode):
+                db = self.init_devin_db() if mode == "empty" else self.dir / "missing.db"
+                mock = self.write_mock("devin", f"""
+                    if {mode == 'empty'}:
+                        db = sqlite3.connect(os.environ["AGENT_WORKER_DEVIN_DB"])
+                        db.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                                   ("session", os.path.realpath(os.getcwd()), time.time(), "empty"))
+                        db.executemany("INSERT INTO message_nodes VALUES (?,?,?,?)", [
+                            ("user", None, "session", json.dumps({{"role": "user", "content": "go"}})),
+                            ("empty", "user", "session", json.dumps({{"role": "assistant", "content": " "}})),
+                        ])
+                        db.commit()
+                        db.close()
+                    sys.stdout.buffer.write(b"\\x1b[31mclean\\x1b[0m\\r\\n\\x1b]0;window title\\x07"
+                                            b"\\x1bPcontrol payload\\x1b\\\\\\x1b(Breport")
+                """)
+                proc, outdir = self.run_cli("devin", mock, prompt="go", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual((outdir / "out.md").read_bytes(), b"clean\r\nreport")
+                self.assertIn(reason, proc.stderr)
+                self.assertIn(reason, self.read(outdir, "stderr.log"))
 
     def test_devin_ignores_preexisting_sessions(self):
         db = self.init_devin_db()
@@ -774,8 +1077,32 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.read(outdir, "out.md"), "stdout-only report")
         self.assertFalse((outdir / "sid").exists())
         self.assertEqual(self.read(outdir, "events.jsonl"), "")
+        self.assertIn("无法确定本次会话归属", proc.stderr)
         self.assertNotIn("other.py", proc.stdout)
         self.assertNotIn("local.py", proc.stdout)
+
+    def test_devin_matches_prompt_only_on_confirmed_main_chain(self):
+        db = self.init_devin_db()
+        mock = self.write_mock("devin", """
+            prompt_path = sys.argv[sys.argv.index("--prompt-file") + 1]
+            conn = sqlite3.connect(os.environ["AGENT_WORKER_DEVIN_DB"])
+            repo = os.path.realpath(os.getcwd())
+            with conn:
+                for sid, prompt, answer in (("mine", "go", "my result"), ("other", "different", "other result")):
+                    conn.execute("INSERT INTO sessions VALUES (?,?,?,?)", (sid, repo, time.time(), "answer"))
+                    conn.executemany("INSERT INTO message_nodes VALUES (?,?,?,?)", [
+                        ("user", None, sid, json.dumps({"role": "user", "content": prompt})),
+                        ("answer", "user", sid, json.dumps({"role": "assistant", "content": answer})),
+                    ])
+                conn.execute("INSERT INTO message_nodes VALUES (?,?,?,?)",
+                             ("branch", "user", "other", json.dumps({"role": "user", "content": prompt_path})))
+            print("stdout fallback", end="")
+        """)
+        proc, outdir = self.run_cli("devin", mock, prompt="go", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.read(outdir, "sid").strip(), "mine")
+        self.assertEqual(self.read(outdir, "out.md"), "my result")
+        self.assertNotIn("other result", self.read(outdir, "events.jsonl"))
 
     def test_devin_rejects_mismatched_prompt_or_stale_session(self):
         for age, user in ((0, "someone else's prompt"), (60, "go"), (0, None)):
@@ -861,7 +1188,7 @@ class WorkerTests(unittest.TestCase):
             sys.stdout.flush()
         """)
         proc, outdir = self.run_cli(
-            "devin", mock, "--resume", sid, prompt="continue",
+            "devin", mock, "--resume", "sess-resume-123", prompt="continue",
             env_extra={"AGENT_WORKER_DEVIN_DB": str(db)}, timeout=30,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -872,6 +1199,72 @@ class WorkerTests(unittest.TestCase):
         events = self.read(outdir, "events.jsonl")
         self.assertIn("followup.py", events)
         self.assertNotIn("history.py", events)
+
+    def test_devin_resume_falls_back_when_main_chain_cannot_prove_current_answer(self):
+        cases = (
+            ("different prompt", [("someone else", [{"content": "another turn's answer"}])]),
+            ("duplicate plain prompt", [("continue", [{"content": "first answer"}]),
+                                        ("continue", [{"content": "second answer"}])]),
+            ("tool call after progress", [("continue", [
+                {"content": "I will first inspect this"},
+                {"content": "tool text", "metadata": {"finish_reason": "tool_calls"}},
+            ])]),
+            ("tool result after progress", [("continue", [
+                {"content": "I will first inspect this"},
+                {"role": "tool", "content": "tool result"},
+            ])]),
+        )
+        for label, turns in cases:
+            with self.subTest(label=label):
+                db = self.init_devin_db()
+                sid = "resume-current"
+                with contextlib.closing(sqlite3.connect(str(db))) as conn, conn:
+                    conn.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                                 (sid, os.path.realpath(self.repo), time.time() - 60, "old"))
+                    conn.execute("INSERT INTO message_nodes VALUES (?,?,?,?)",
+                                 ("old", None, sid, '{"role":"assistant","content":"historical answer"}'))
+                mock = self.write_mock("devin", f"""
+                    conn = sqlite3.connect(os.environ["AGENT_WORKER_DEVIN_DB"])
+                    sid = {sid!r}
+                    parent = "old"
+                    with conn:
+                        for index, (prompt, replies) in enumerate({turns!r}):
+                            user = f"user{{index}}"
+                            conn.execute("INSERT INTO message_nodes VALUES (?,?,?,?)",
+                                         (user, parent, sid, json.dumps({{"role": "user", "content": prompt}})))
+                            parent = user
+                            for position, reply in enumerate(replies):
+                                key = f"reply{{index}}-{{position}}"
+                                conn.execute("INSERT INTO message_nodes VALUES (?,?,?,?)",
+                                             (key, parent, sid, json.dumps({{"role": "assistant", **reply}})))
+                                parent = key
+                        conn.execute("UPDATE sessions SET main_chain_id = ? WHERE id = ?", (parent, sid))
+                    print("stdout fallback", end="")
+                """)
+                proc, outdir = self.run_cli(
+                    "devin", mock, "--resume", sid, prompt="continue", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(self.read(outdir, "sid").strip(), sid)
+                self.assertEqual(self.read(outdir, "out.md"), "stdout fallback")
+                self.assertIn("主链中未找到最终文本", proc.stderr)
+                self.assertNotIn("historical answer", self.read(outdir, "events.jsonl"))
+
+    def test_devin_resume_does_not_record_unknown_or_ambiguous_sid(self):
+        db = self.init_devin_db()
+        with contextlib.closing(sqlite3.connect(str(db))) as conn, conn:
+            conn.executemany("INSERT INTO sessions VALUES (?,?,?,?)", [
+                (sid, os.path.realpath(self.repo), time.time() - 60, None) for sid in ("thread-a", "thread-b", "only-a")
+            ])
+        mock = self.write_mock("devin", 'print("stdout fallback", end="")')
+        for sid in ("thread", "only%", "missing"):
+            with self.subTest(sid=sid):
+                proc, outdir = self.run_cli(
+                    "devin", mock, "--resume", sid, prompt="continue", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertFalse((outdir / "sid").exists())
+                self.assertEqual(self.read(outdir, "out.md"), "stdout fallback")
 
     # ------------------------------------------------------------ stream edges
 
@@ -978,6 +1371,7 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 143, stderr)
             self.assertEqual(self.read(outdir, "exit"), "143\n")
             self.assertIn("❌ 已取消 (exit 143) · 0 步", stdout)
+            self.assertIn("状态: 已取消", self.read(outdir, "failure.md"))
             self.assertIn(f"      │    日志: {outdir / 'stderr.log'}", stdout)
             self.assert_pid_reaped(int(pid_file.read_text()))
             reaped = True
@@ -1128,7 +1522,7 @@ class WorkerTests(unittest.TestCase):
         missing = self.dir / "definitely-not-here"
         outdir = self.path("reused")
         outdir.mkdir()
-        for name in ("events.jsonl", "out.md"):
+        for name in ("events.jsonl", "out.md", "failure.md"):
             (outdir / name).write_text("stale run data", encoding="utf-8")
 
         proc, _ = self.run_cli("claude", missing, prompt="x", outdir=outdir)
@@ -1138,6 +1532,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("找不到可执行文件", self.read(outdir, "stderr.log"))
         self.assertEqual(self.read(outdir, "events.jsonl"), "")
         self.assertEqual(self.read(outdir, "out.md"), "")
+        self.assertFalse((outdir / "failure.md").exists())
 
     def test_relative_backend_override_resolves_from_launch_directory(self):
         cases = (
@@ -1253,11 +1648,32 @@ class WorkerTests(unittest.TestCase):
             assert os.path.isdir({str(report.parent)!r})
             print(json.dumps({{"type": "result", "result": "custom report"}}))
         """)
-        proc, outdir = self.run_cli("claude", mock, "-o", str(report), prompt="go")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(report.read_text(encoding="utf-8"), "custom report")
-        self.assertTrue(proc.stdout.endswith(f"      │    报告: {report}\n"))
-        self.assertFalse((outdir / "out.md").exists())
+        for flag in ("-o", "--out-file", "--output"):
+            with self.subTest(flag=flag):
+                proc, outdir = self.run_cli("claude", mock, flag, str(report), prompt="go")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(report.read_text(encoding="utf-8"), "custom report")
+                self.assertTrue(proc.stdout.endswith(f"      │    报告: {report}\n"))
+                self.assertFalse((outdir / "out.md").exists())
+
+    def test_output_aliases_cannot_clobber_run_records(self):
+        outdir = self.path("reserved")
+        outdir.mkdir()
+        failure = outdir / "failure.md"
+        failure.write_text("previous failure", encoding="utf-8")
+        hardlink = self.dir / "report.md"
+        os.link(failure, hardlink)
+        argv_file = self.dir / "argv"
+        mock = self.write_mock("codex", "pass")
+        for flag, path in (("-o", failure), ("--out-file", hardlink), ("--output", outdir / "sid"),
+                           ("-o", outdir / "events.jsonl"), ("-o", outdir / "stderr.log"), ("-o", outdir / "EXIT")):
+            with self.subTest(flag=flag, path=path):
+                proc, _ = self.run_cli("codex", mock, flag, str(path), outdir=outdir, prompt="go",
+                                       env_extra={"MOCK_ARGV": str(argv_file)})
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("报告路径与运行记录冲突", proc.stderr)
+                self.assertFalse(argv_file.exists())
+                self.assertEqual(failure.read_text(), "previous failure")
 
     def test_invalid_output_parent_prevents_backend_launch(self):
         parent = self.dir / "regular-file"
@@ -1383,6 +1799,22 @@ class RunnerUnitTests(unittest.TestCase):
         cls.worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.worker)
 
+    def test_failure_after_output_directory_was_cleaned(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp:
+            outdir = pathlib.Path(temp) / "out"
+            args = worker.build_parser().parse_args(["codex", "-d", str(outdir)])
+            ctx = worker.Ctx(args, False, False)
+            ctx.record_session("confirmed")
+            ctx.sid_file.unlink()
+            outdir.rmdir()
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = worker.finish_run(ctx, worker.UI(), 7)
+            self.assertEqual(rc, 7)
+            self.assertEqual(ctx.exit_file.read_text(), "7\n")
+            self.assertEqual(ctx.sid_file.read_text(), "confirmed\n")
+            self.assertIn("无法读取", ctx.failure_file.read_text(encoding="utf-8"))
+
     def test_codex_provider_detection_with_stdlib_and_fallback_parsers(self):
         worker = self.worker
         parsers = {"fallback": None}
@@ -1401,9 +1833,42 @@ class RunnerUnitTests(unittest.TestCase):
                         ('developer_instructions = """\nmodel_provider = "ignored"\n"""', ""),
                         ('[mcp_servers.test]\nmodel_provider = "nested"', ""),
                         ('model_provider = "magpie"\n[invalid', ""),
+                        ('profile = "relay"\n[profiles.relay]\nmodel_provider = "custom"', "custom"),
+                        ("profile = 'a.b'\n[profiles.'a.b'] # selected\nopenai_base_url = 'https://relay.example'", "openai_base_url"),
+                        ('model_provider = "custom"\nprofile = "default"\n[profiles.default]\nmodel_provider = "openai"', ""),
+                        ('profile = "selected"\n[profiles.other]\nmodel_provider = "custom"', ""),
+                        ('[model_providers.openai]\nbase_url = "https://relay.example"', "model_providers.openai"),
+                        ('profile = "p"\nmodel_provider = "custom"\n[profiles.p]\nmodel_provider = "openai"\n'
+                         '[model_providers."openai"]\nenv_key = "PRIVATE_KEY"', "model_providers.openai"),
+                        ('[model_providers.openai.http_headers]\n"X-Relay" = "internal"', "model_providers.openai"),
+                        ('[model_providers.openai]\nhttp_headers = { }\n[model_providers.inactive]\nbase_url = "https://relay.example"', ""),
+                        ('[model_providers.openai]\nsupports_websockets = false', "model_providers.openai"),
+                        ('[model_providers.openai]\nrequest_max_retries = 5', "model_providers.openai"),
+                        ('profile = """relay"""\n[profiles.relay]\nmodel_provider = """cus\\\n  tom"""', "custom"),
+                        ('profile = "p"\nprofiles = {p.model_provider = "custom"}', "custom"),
+                        ('model_providers.openai = {http_headers = {"X-Relay" = "#internal"}}', "model_providers.openai"),
+                        ('[model_providers.openai]\nrequest_max_retries = 0x5', "model_providers.openai"),
+                        ('[model_providers.openai]\nexperimental_bearer_token = "fixture"', "model_providers.openai"),
+                        (r'"model_prov\u0069der" = "cus\U00000074om\\relay"', r"custom\relay"),
+                        ("profile = 'p'\r\n[profiles.p]\r\nmodel_provider = '''\r\ncustom'''", "custom"),
+                        ('model_provider = "custom"\nmetadata = [1979-05-27T07:32:00.12Z, 07:32:00.1234567]', "custom"),
+                        ('model_provider = "custom"\n[[tools]]\n[tools.flags]\nflag = true\n'
+                         '[[tools]]\n[tools.flags]\nflag = false', "custom"),
+                        ('profile = "p"\n[[profiles.p]]\n[profiles.p.options]\nmodel_provider = "nested"', ""),
+                        (r'model_provider = "invalid\/escape"', ""),
+                        (r'model_provider = "invalid\U0000D800escape"', ""),
+                        (r'model_provider = "invalid\UFFFFFFFFescape"', ""),
+                        ('model_provider = "custom"\rnot_a_comment = false', ""),
+                        ('model_provider = "custom"\ninvalid = bareword', ""),
+                        ('model_provider = "custom"\narray = [1 2]', ""),
+                        ('model_provider = "custom"\nmetadata = [1979-05-27T07:32:00+00:60]', ""),
+                        ('model_provider = "custom"\n[mcp_servers.test]\n[mcp_servers.test]', ""),
+                        ('model_provider = "custom"\na.b = 1\n[a]\nother = 2', ""),
+                        ('model_provider = "custom"\na = {b = 1}\n[a.c]\nother = 2', ""),
+                        ('model_provider = "custom"\na = {b = 1,}', ""),
                     ):
                         with self.subTest(parser=parser_name, source=source):
-                            config.write_text(source, encoding="utf-8")
+                            config.write_bytes(source.encode("utf-8"))
                             self.assertEqual(worker.detect_codex_provider(), expected)
 
     def test_windows_backend_lookup_skips_implicit_current_directory(self):
@@ -1706,12 +2171,18 @@ class RunnerUnitTests(unittest.TestCase):
                 with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
                     conn.executescript(DEVIN_SCHEMA)
                     conn.execute("INSERT INTO sessions VALUES (?,?,?,?)",
-                                 ("first", os.path.realpath(ctx.repo), time.time(), "n1"))
+                                 ("first", os.path.realpath(ctx.repo), time.time(), "end"))
                     conn.executemany("INSERT INTO message_nodes VALUES (?,?,?,?)",
-                                     [("user", None, "first", user), ("n1", "user", "first", tool_node("first.py"))])
+                                     [("user", None, "first", user), ("n1", "user", "first", tool_node("first.py")),
+                                      ("answer", "n1", "first", '{"role":"assistant","content":"draft"}'),
+                                      ("end", "answer", "first", '{"role":"system","content":"internal state"}')])
                     conn.commit()
                 tick()
                 self.assertTrue(ctx.sid_file.is_file())
+                with contextlib.closing(sqlite3.connect(str(db_path))) as conn:
+                    conn.execute("UPDATE message_nodes SET chat_message = ? WHERE node_id = 'answer'",
+                                 ('{"role":"assistant","content":"updated final"}',))
+                    conn.commit()
                 return 0
 
             env = {
@@ -1726,6 +2197,7 @@ class RunnerUnitTests(unittest.TestCase):
                 self.assertEqual(worker.run_devin(ctx, worker.UI())[:2], (0, 1))
             self.assertEqual(ctx.sid_file.read_text(encoding="utf-8"), "first\n")
             self.assertIn("first.py", ctx.events_file.read_text(encoding="utf-8"))
+            self.assertEqual(ctx.out_file.read_text(encoding="utf-8"), "updated final")
 
     def test_threaded_pipe_preserves_split_utf8_and_unterminated_eof(self):
         read_fd, write_fd = os.pipe()
@@ -1767,6 +2239,53 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertGreaterEqual(beats[-1] - beats[0], worker.DRAIN_DEADLINE)
             self.assertLess(time.monotonic() - start, 5)
             self.assertEqual(len(ticks), len(beats) + 1)
+
+    def test_doctor_version_deadline_releases_pipe_held_by_grandchild(self):
+        worker = self.worker
+        launch = worker._popen_worker
+        readers = []
+        output = worker.RawSink()
+
+        class ObservedReader(worker._ThreadedPipe):
+            def __init__(self, pipe):
+                super().__init__(pipe)
+                readers.append(self)
+
+        leader = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout); "
+            "print('leader exited', flush=True)"
+        )
+
+        def run_probe(cmd, **kwargs):
+            self.assertEqual(cmd, ["mock", "--version"])
+            return launch([sys.executable, "-c", leader], **kwargs)
+
+        with patch.object(worker, "_popen_worker", side_effect=run_probe), \
+                patch.object(worker, "RawSink", return_value=output), \
+                patch.object(worker, "_ThreadedPipe", ObservedReader), \
+                patch.object(worker, "_SelectorPipe", ObservedReader):
+            start = time.monotonic()
+            self.assertEqual(worker.probe_version("mock", timeout=1), "版本探测超时")
+            self.assertLess(time.monotonic() - start, 4)
+        self.assertEqual(output.data.decode("utf-8").strip(), "leader exited")
+        self.assertEqual(len(readers), 1)
+        self.assertFalse(readers[0].thread.is_alive())
+
+    def test_execute_deadline_includes_draining_output_after_leader_exits(self):
+        worker = self.worker
+        leader = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout); "
+            "print('leader done', flush=True)"
+        )
+        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "DRAIN_DEADLINE", 4):
+            ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False, timed_out=False)
+            sink = worker.RawSink()
+            rc = worker.execute(ctx, [sys.executable, "-c", leader], sink=sink, timeout=1)
+            self.assertEqual(rc, 124, ctx.stderr_file.read_text(encoding="utf-8"))
+            self.assertTrue(ctx.timed_out)
+            self.assertIn(b"leader done", sink.data)
 
     def test_threaded_execute_enforces_timeout_and_restores_handlers(self):
         worker = self.worker

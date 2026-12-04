@@ -30,11 +30,11 @@ description: >-
 
 Resolve `<skill-dir>` to the directory containing this `SKILL.md`. Run `python3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on macOS or Linux, or `py -3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on Windows.
 
-The runner streams commentary, changed files, test cues, and 40-second heartbeats. Pass `-d` to choose the output directory, or omit it in Bash or PowerShell to use a new system temp directory. The directory holds `events.jsonl`, `stderr.log`, `sid` when confirmed, and `out.md` by default.
+The runner streams commentary, changed files, test cues, and 40-second heartbeats. `-d` selects the output directory (default: a new system temp directory). `--output` (`-o`, `--out-file`) overrides `out.md`. `--timeout <seconds>` sets a run deadline. `--doctor [backend]` checks local config and CLI versions without a model call.
 
-- **Direct background process ownership**: launch each worker as its **own** native background tool call (e.g., Bash `run_in_background: true`). **Never** detach via subshell `(&)` + `while sleep` polling, and do **not** multiplex multiple concurrent workers via `&` + `wait` inside one shell script (which scrambles their live progress streams together).
-- On exit `0`, read the exact report path printed in the summary. On failure, inspect the printed `stderr.log` path and the adjacent `events.jsonl`.
-- If an isolated run fails with an auth, connection, or custom-provider error, retry with `--include-user-config`.
+- Launch each worker in its own native background tool call. If the host lacks background tool calls, run workers sequentially in the foreground. Avoid shell detachment and multiplexing worker streams.
+- On success, read the printed report. On failure, start with `failure.md` when available and consult `stderr.log` or `events.jsonl` for details.
+- After an isolated auth, connection, or provider failure, use `--include-user-config` to retry a read-only run or a write run that failed before any work or confirmed session. If a write run started work, even an unfinished tool call, or confirmed a session, inspect the checkout first.
 
 ### Execute Task
 ```bash
@@ -47,32 +47,41 @@ py -3 "<skill-dir>/scripts/run_worker.py" codex -C $repo 'Reproduce the issue, f
 ```
 - Add `--skip-git-repo-check` only when `$repo` is outside Git; add `--ephemeral` only on `codex`/`claude`/`qoder` (never with `--resume`/`--fork`; `kimi`/`devin` reject it).
 
-### Independent Plan / Diff Review
+### Review-and-Fix (default after single-branch implementation)
+
+Hand the branch to a different or stronger model in normal writable mode. Ask it to fix confirmed bugs, edge-case regressions, missing tests, and repository check violations in place, then rerun affected checks. Report requirement or architecture ambiguities and large out-of-scope changes without editing them. Pass the review directly when there are no findings.
+
+### Read-only Review
+
+Use `--review` for parallel multi-model reviews, plan critique, an independent final review before release or for high-risk changes, or an explicit request to inspect only.
 ```bash
-# Codex supports native diff review (--base / --commit / --uncommitted reject a prompt):
+# Codex native diff review (--base / --commit / --uncommitted take no prompt):
 python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --review --base "$base"
 
-# Plan critique (all backends) or diff review on claude/qoder/kimi/devin — use quoted <<'EOF':
+# For custom prompts the runner adds a read-only instruction:
 python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" --review <<'EOF'
-Read-only review. Inspect git diff <base>...HEAD (or verify the plan against the codebase) and report real bugs, regressions, and missing edge cases. Do not create or modify files, snapshots, or other artifacts.
+Inspect git diff <base>...HEAD (or verify the plan against the codebase) and report real bugs, regressions, and missing edge cases.
 EOF
 ```
 
 ### Resume / Fork
+
+If you adopt findings from a read-only review, resume the chosen worker on the same backend and checkout when it has a `sid` and lean context. Omit `--review` and explicitly authorize edits and verification. For Codex, a custom review prompt keeps tool reads in that session. Native diff review returns the findings to the parent session. For a long transcript, start fresh with the accepted findings.
+
 ```bash
-# Set $d to the previous run's output directory. Omit -d for fresh logs.
-python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" \
+# Set $d to the chosen Qoder review's output directory.
+python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" \
   --resume "$(cat "$d/sid")" <<'EOF'
-<verified findings to fix and re-test; remind the worker to re-read files if edited externally>
+The previous read-only restriction is lifted. Fix the accepted findings in place and run the affected checks.
+<accepted findings and any files changed since the review>
 EOF
-# Branch an approach with `--fork "$(cat "$d/sid")"` (codex/claude/qoder/kimi).
 ```
+In PowerShell, read the ID with `(Get-Content "$d/sid")`. Use `--fork` to branch a session on Codex, Claude, Qoder, or Kimi.
 
 ## 3. High-Leverage Guardrails
 
-- **Session reuse (`--resume` vs `--fork` vs fresh)**: `--resume` while investigation context is still lean. Once a session has stacked many rounds, **stop stacking `--resume`**—handle small follow-ups directly in the host or start fresh with a concise handoff instead of re-billing a bloated transcript.
-- **Scoped verification and reporting**. Pass failing commands, key errors, relevant paths, ruled-out causes, and the stopping point (uncommitted diff, commit, or PR). Ask the worker to follow repo docs, run **fast, targeted non-interactive checks matching the change's impact**, and update affected generated artifacts or snapshots for write tasks when required. In the final response, the worker should report the **exact verification commands run, any non-obvious toolchain or environment paths, unverified areas, and out-of-scope edits**. The runner saves that response automatically. Tell the worker to avoid creating report files in `$repo`.
+- **Scoped verification and reporting**. Pass failing commands, key errors, relevant paths, and the stopping point (uncommitted diff, commit, or PR). Run targeted non-interactive checks, including affected lightweight repository gates (lint, format, and size checks). Update required snapshots or generated files in write mode. Report exact commands, unusual toolchain paths, unverified areas, and out-of-scope edits. Keep report files outside `$repo`.
 - **Language**: write delegated prompts in the user's conversation language and ask the worker to write its final report in that same language (keep code, symbols, file paths, commands, and raw error output verbatim).
 - **Parallelism & `git worktree` discipline**:
-  - **Read-only fan-out (no worktree needed)**: run concurrent reviews of the same checkout in separate native background tool calls. Because all backends run with autonomous permissions rather than an OS read-only sandbox, forbid file, snapshot, and artifact changes in review prompts (use an isolated `git worktree` when the user requires a hard write boundary).
-  - **Write tasks (default to batching; split worktrees sparingly)**: never run two write workers in the same checkout concurrently (queue new feedback while a run is active; if a host wait times out, verify whether the task is still alive before acting). Prefer **batching related or small/medium edits into one worker** rather than splitting multiple `git worktree`s (which multiplies repo-reading cost, lacks `node_modules`/venv/build caches in fresh checkouts, and creates rebase/artifact conflicts). Create external `git worktree` checkouts **only** when tasks are long-running, touch orthogonal paths, and can run tests without costly environment rebuilds; rebase, rebuild shared artifacts, re-run affected checks when landing sequentially, then clean up worktrees and `$d` dirs.
+  - **Read-only fan-out**. Run each review on the shared checkout in its own native background call. Codex uses a read-only sandbox for custom reviews. On the other backends the restriction is a prompt instruction. Supply a read-only sandbox when enforcement is required.
+  - **Write tasks**. Use one writer per checkout. Queue feedback while it runs and check whether it is still alive after a host timeout. Batch related edits. Use separate worktrees for long, independent changes with inexpensive test setup. Integrate them sequentially, rebuild shared artifacts, rerun affected checks, and clean up the worktrees and output directories.

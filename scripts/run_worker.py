@@ -6,11 +6,14 @@ import argparse
 import codecs
 import contextlib
 import ctypes
+import datetime
 import errno
 import json
+import math
 import ntpath
 import os
 import pathlib
+import platform
 import queue
 import re
 import selectors
@@ -38,6 +41,13 @@ TEST_BUILD_RE = re.compile(
     r"swift\s+(?:build|test)|xcodebuild|tsc\b|run-tests|just\s+(?:t|l|test|check)|make\s+(?:test|check|build))\b"
 )
 PROGRESS_HINT = "工具调用之间的过渡进度说明必须使用一句简短中文（不带 Markdown 标题或列表）；最终报告语言按用户任务要求。"
+READ_ONLY_REVIEW = (
+    "这是只读审查。禁止创建、修改或删除仓库中的任何文件，也禁止创建、修改或删除快照或临时产物。"
+    "只做只读检查，并在最终回复中报告发现。"
+)
+ANSI_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
+                     r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)"
+                     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]")
 RULE_LINE = "─" * 50
 BODY_WIDTH = 58
 TIMELINE_RAIL = "      │"
@@ -85,18 +95,42 @@ THINK_INTERVAL = 12.0
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
 ISOLATED_BACKENDS = ("codex", "claude", "qoder")
 AUTH_CONNECTION_RE = re.compile(
-    r"\b(?:401|403)\b|unauthorized|authentication|api key|not logged in|reconnecting|"
-    r"connection|timed out|timeout|econnrefused|proxy|provider|base_url",
+    r"\b(?:http(?:/\d(?:\.\d)?)?(?: (?:status|error))?|api error|status(?: code)?)[:= ]+(?:401|403)\b"
+    r"|\b(?:401 Unauthorized|403 Forbidden|authentication[ _](?:failed|required|error)|not logged in)\b"
+    r"|\binvalid_api_key\b"
+    r"|\b(?:(?:invalid|incorrect|missing|expired) api[ _-]key|api[ _-]key (?:is )?(?:invalid|missing|required|not set))\b"
+    r"|\b(?:(?:api|proxy|provider|upstream) connection (?:refused|failed|timed out)|econnrefused)\b"
+    r"|\b(?:failed to connect to (?:the )?(?:api|proxy|provider)|(?:unknown|unsupported|unconfigured) model provider)\b",
     re.IGNORECASE,
 )
-CODEX_PROVIDER_KEYS = ("model_provider", "openai_base_url")
+CODEX_PROVIDER_STRINGS = ("base_url", "env_key", "env_key_instructions", "experimental_bearer_token", "wire_api")
+CODEX_PROVIDER_TABLES = ("http_headers", "env_http_headers", "query_params", "auth", "aws")
+CODEX_PROVIDER_FLAGS = ("requires_openai_auth", "supports_websockets")
+CODEX_PROVIDER_LIMITS = ("request_max_retries", "stream_max_retries", "stream_idle_timeout_ms")
 TOML_SINGLE_LINE_STRING = r'"(?:[^"\\\n]|\\[^\n])*"' r"|'[^'\n]*'"
-TOML_VALUE_TOKEN_RE = re.compile(
-    r'"""(?:[^"\\]|\\[\s\S]|"(?!""))*"{3,5}'
-    r"|'''[\s\S]*?'{3,5}"
-    rf"|{TOML_SINGLE_LINE_STRING}|#[^\n]*|[\[\]{{}}\n\"']"
+TOML_MULTILINE_STRING = r'"""(?:[^"\\]|\\[\s\S]|"(?!""))*"{3,5}' r"|'''[\s\S]*?'{3,5}"
+TOML_STRING_RE = re.compile(rf"{TOML_MULTILINE_STRING}|{TOML_SINGLE_LINE_STRING}")
+TOML_VALUE_TOKEN_RE = re.compile(rf"{TOML_STRING_RE.pattern}|#[^\n]*|[\[\]{{}}\n\"']")
+TOML_KEY = rf"(?:[A-Za-z0-9_-]+|{TOML_SINGLE_LINE_STRING})"
+TOML_KEY_PATH = rf"{TOML_KEY}(?:[ \t]*\.[ \t]*{TOML_KEY})*"
+TOML_TABLE_RE = re.compile(
+    rf"(?:\[[ \t]*({TOML_KEY_PATH})[ \t]*\]|\[\[[ \t]*({TOML_KEY_PATH})[ \t]*\]\])[ \t]*(?:#.*)?"
 )
-TOML_STRING_VALUE_RE = re.compile(rf"({TOML_SINGLE_LINE_STRING})[ \t]*(?:#.*)?")
+TOML_ASSIGNMENT_RE = re.compile(rf"({TOML_KEY_PATH})[ \t]*=[ \t]*")
+TOML_SPACE_RE = re.compile(r"[ \t]*")
+TOML_ARRAY_SPACE_RE = re.compile(r"(?:[ \t\n]+|#[^\n]*)*")
+TOML_SCALAR_RE = re.compile(r"[^#,}\]\n]*")
+TOML_DECIMAL = r"[+-]?(?:0|[1-9](?:_?[0-9])*)"
+TOML_INTEGER_RE = re.compile(
+    rf"{TOML_DECIMAL}|0x[0-9a-fA-F](?:_?[0-9a-fA-F])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*"
+)
+TOML_FLOAT_RE = re.compile(rf"{TOML_DECIMAL}(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)|"
+                           rf"{TOML_DECIMAL}\.[0-9](?:_?[0-9])*|[+-]?(?:inf|nan)")
+TOML_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
+TOML_HOUR_MINUTE = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]"
+TOML_TIME = rf"{TOML_HOUR_MINUTE}:[0-5][0-9](?:\.[0-9]+)?"
+TOML_DATETIME_RE = re.compile(rf"{TOML_DATE}[Tt ]{TOML_TIME}(?:[Zz]|[+-]{TOML_HOUR_MINUTE})?")
+TOML_ESCAPES = {'"': '"', "\\": "\\", "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r"}
 
 
 def fmt_elapsed(t0: float) -> str:
@@ -285,8 +319,8 @@ def content_text(content) -> str:
     if isinstance(content, list):
         parts = []
         for block in content:
-            if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
             elif isinstance(block, str):
                 parts.append(block)
         return "".join(parts)
@@ -509,10 +543,13 @@ class LineSink:
 
 
 class RawSink:
-    def __init__(self):
+    def __init__(self, *, limit=None):
         self.data = bytearray()
+        self.limit = limit
 
     def feed(self, chunk: bytes) -> None:
+        if self.limit is not None:
+            chunk = chunk[:max(0, self.limit - len(self.data))]
         self.data.extend(chunk)
 
     def finish(self) -> None:
@@ -555,20 +592,47 @@ class Ctx:
         )
         self.events_file = self.out_dir / "events.jsonl"
         self.stderr_file = self.out_dir / "stderr.log"
+        self.failure_file = self.out_dir / "failure.md"
         self.sid_file = self.out_dir / "sid"
         self.exit_file = self.out_dir / "exit"
+        report = self.out_file.resolve()
+        for reserved in (self.events_file, self.stderr_file, self.failure_file, self.sid_file, self.exit_file):
+            target = reserved.resolve()
+            # Reserve these names even before the run creates them on a case-insensitive volume.
+            same_name = (report.name.casefold() == target.name.casefold() and report.parent.is_dir()
+                         and target.parent.is_dir() and report.parent.samefile(target.parent))
+            if same_name or report == target or (report.is_file() and target.is_file() and report.samefile(target)):
+                raise ValueError(f"报告路径与运行记录冲突: {reserved}")
         # Never let a reused -d leak the previous run's terminal state.
         self.exit_file.unlink(missing_ok=True)
         self.sid_file.unlink(missing_ok=True)
+        if self.failure_file.is_file() or self.failure_file.is_symlink():
+            self.failure_file.unlink(missing_ok=True)
         self.is_review = is_review
         self.fixed_review_target = fixed_review_target
         self.prompt = ""
         self.include_user_config = bool(args.include_user_config)
         self.auth_or_connection_error = False
+        self.work_started = False
+        self.last_status = ""
+        self.sid = ""
         self.missing_bin = False
         self.canceled = False
+        self.timed_out = False
+        self.deadline = None
         self.cancel_sig = int(signal.SIGTERM)
         self.model, self.effort = resolve_model_effort(args, is_review)
+
+    def record_session(self, sid: str) -> None:
+        self.sid = sid
+        if not self.a.ephemeral:
+            self.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.sid_file.write_text(sid + "\n", encoding="utf-8")
+
+    def record_status(self, detail: str, *, error: bool = False) -> None:
+        detail = ANSI_RE.sub("", detail)
+        self.last_status = detail[-1000:]
+        self.auth_or_connection_error = error and bool(AUTH_CONNECTION_RE.search(detail))
 
 
 def write_private_text(path: pathlib.Path, text: str) -> None:
@@ -981,7 +1045,14 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
             select_timeout: float = 5.0, timeout=None, stderr_mode: str = "w") -> int:
     rc = 0
     start = time.monotonic()
+    deadline = getattr(ctx, "deadline", None)
+    if timeout is not None:
+        local_deadline = start + timeout
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
     with ctx.stderr_file.open(stderr_mode, encoding="utf-8") as err_out:
+        if deadline is not None and time.monotonic() >= deadline:
+            ctx.timed_out = True
+            return 124
         try:
             proc, job = _popen_worker(
                 cmd,
@@ -1017,6 +1088,8 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
 
         def forward_sig(signum: int, _frame: object) -> None:
             nonlocal cancel_deadline, killed
+            if timed_out:
+                return
             ctx.canceled = True
             ctx.cancel_sig = int(signum)
             if cancel_deadline is not None:
@@ -1071,25 +1144,30 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                     elif WINDOWS and not cancel_forwarded:
                         cancel_forwarded = True
                         _terminate_tree(proc, job)
-                if timeout is not None and not timed_out and (now - start) >= timeout:
-                    timed_out = True
-                    if not killed:
-                        force_kill()
-                        killed = WINDOWS
-
+                wait = min(select_timeout, 0.2)
+                deadline_active = deadline is not None and cancel_deadline is None and not timed_out
+                if deadline_active:
+                    wait = min(wait, max(0.0, deadline - now))
                 if not eof:
-                    wait = min(select_timeout, 0.2)
                     if drain_deadline is not None:
-                        wait = min(0.1, max(0.0, drain_deadline - now))
+                        wait = min(wait, 0.1, max(0.0, drain_deadline - now))
                     eof = reader.pump(sink, wait)
                 else:
                     # stdout closed but the leader may still be running: keep polling.
-                    time.sleep(0.05)
+                    time.sleep(min(wait, 0.05))
 
                 if tick is not None:
                     tick()
                 if heartbeat is not None:
                     heartbeat()
+
+                # The process group can still be active after its leader exits,
+                # and its remaining output is part of the run's budget.
+                if deadline_active and cancel_deadline is None and time.monotonic() >= deadline:
+                    timed_out = True
+                    ctx.timed_out = True
+                    force_kill()
+                    killed = True
 
                 exited = proc.poll() is not None
                 if exited and eof:
@@ -1100,9 +1178,6 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                         drain_deadline = time.monotonic() + DRAIN_DEADLINE
                     elif time.monotonic() >= drain_deadline:
                         break
-                if timed_out and exited:
-                    break
-
             wrc = proc.wait()
             rc = 124 if timed_out else wrc
         finally:
@@ -1118,10 +1193,12 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                     if WINDOWS:
                         if not killed:
                             force_kill()
-                    else:
+                    elif not killed:
                         # The leader may already be gone while a descendant is still running.
                         _killpg(pgid, signal.SIGTERM)
                         grace_until = time.monotonic() + 1.0
+                        if deadline is not None:
+                            grace_until = min(grace_until, deadline)
                         while not killed and time.monotonic() < (cancel_deadline or grace_until):
                             try:
                                 os.killpg(pgid, 0)
@@ -1156,6 +1233,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
 
 def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
+    custom_review = ctx.is_review and not ctx.fixed_review_target and bool(ctx.prompt.strip())
     stage = ctx.out_dir / f".out.stage.{os.getpid()}.md"
     stage.unlink(missing_ok=True)
 
@@ -1166,7 +1244,11 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         ui.status("ℹ️", f"检测到自定义 Codex provider ({auto_provider})，已自动保留用户配置", wrap=False)
     if not ctx.include_user_config:
         cmd.append("--ignore-user-config")
-    cmd.append("--dangerously-bypass-approvals-and-sandbox")
+    if custom_review:
+        # Keep the reads in the resumable thread. Native review uses a separate reviewer.
+        cmd.extend(["--sandbox", "read-only"])
+    else:
+        cmd.append("--dangerously-bypass-approvals-and-sandbox")
     if a.skip_git_repo_check:
         cmd.append("--skip-git-repo-check")
     if a.ephemeral:
@@ -1186,7 +1268,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         cmd.extend(["resume", "--json", "-o", str(stage), a.resume, "-"])
     elif a.fork is not None:
         cmd.extend(["fork", "--json", "-o", str(stage), a.fork, "-"])
-    elif ctx.is_review:
+    elif ctx.is_review and not custom_review:
         cmd.extend(["review", "--json", "-o", str(stage)])
         if a.base:
             cmd.extend(["--base", a.base])
@@ -1194,8 +1276,6 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             cmd.extend(["--commit", a.commit])
         elif a.uncommitted:
             cmd.append("--uncommitted")
-        elif ctx.prompt.strip():
-            cmd.append("-")
     else:
         cmd.extend(["--json", "-o", str(stage), "-"])
 
@@ -1215,10 +1295,13 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
     def handle_event(ev: dict) -> None:
         etype = ev.get("type", "")
+        if etype in ("item.started", "item.updated", "item.completed"):
+            ctx.work_started = True
         if etype == "thread.started":
             st["sid"] = ev.get("thread_id", "")
-            if st["sid"] and not a.ephemeral:
-                ctx.sid_file.write_text(st["sid"] + "\n", encoding="utf-8")
+            if st["sid"]:
+                ctx.record_session(st["sid"])
+                ctx.record_status(etype)
         elif etype == "item.started":
             flush_pending_note()
             item = ev.get("item") or {}
@@ -1277,6 +1360,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         elif etype == "turn.completed":
             st["pending_note"] = ""
             st["is_error"] = False
+            ctx.record_status(etype)
         elif etype == "turn.failed":
             st["is_error"] = True
             err = ev.get("error")
@@ -1285,11 +1369,11 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             else:
                 emsg = ev.get("message") or err or str(ev)
             detail = str(emsg)
-            ctx.auth_or_connection_error |= bool(AUTH_CONNECTION_RE.search(detail))
+            ctx.record_status(f"{etype}: {detail}", error=True)
             ui.status("⚠️", f"错误: {detail[:160]}")
         elif etype == "error":
             detail = str(ev.get("message") or ev)
-            ctx.auth_or_connection_error |= bool(AUTH_CONNECTION_RE.search(detail))
+            ctx.record_status(f"{etype}: {detail}", error=True)
             ui.status("⚠️", f"重试/提示: {detail[:160]}")
 
     def heartbeat() -> None:
@@ -1380,9 +1464,10 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         ev_sid = ev.get("session_id")
         if ev_sid and ev_sid != a.fork and ev_sid != st["sid"]:
             st["sid"] = ev_sid
-            if not a.ephemeral:
-                ctx.sid_file.write_text(ev_sid + "\n", encoding="utf-8")
+            ctx.record_session(ev_sid)
 
+        if etype in ("tool_progress", "tool_use_summary") or (etype == "assistant" and not ev.get("error")):
+            ctx.work_started = True
         if etype == "assistant":
             msg = ev.get("message") or {}
             mid = str(msg.get("id") or "default")
@@ -1462,10 +1547,12 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 st["is_error"] = True
                 detail = str(ev.get("subtype") or ev.get("result") or "unknown error")
                 summary = f"{detail}\n{ev.get('result', '')}\n{ev.get('errors', '')}"
-                ctx.auth_or_connection_error |= bool(AUTH_CONNECTION_RE.search(summary))
+                ctx.record_status(summary, error=True)
                 ui.status("⚠️", f"{ctx.title} 错误: {detail[:160]}")
+            else:
+                ctx.record_status(f"result: {ev.get('subtype') or 'success'}")
 
-    feed = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n".encode("utf-8")
+    feed = ctx.prompt.encode("utf-8")
     with ctx.events_file.open("w", encoding="utf-8") as ev_out:
         rc = execute(
             ctx,
@@ -1479,7 +1566,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     if rc == 0 and st["is_error"]:
         rc = 1
     if rc == 0 and not a.ephemeral and fallback_sid and not st["sid"]:
-        ctx.sid_file.write_text(fallback_sid + "\n", encoding="utf-8")
+        ctx.record_session(fallback_sid)
 
     rc = write_report(ctx, st["final_result_text"] or st["last_assistant_text"], rc, ui)
 
@@ -1514,8 +1601,8 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             return 127, 0, ""
         if ctx.canceled:
             return 128 + ctx.cancel_sig, 0, ""
-        if fork_rc == 124:
-            msg = "❌ Kimi fork 超时（30s）"
+        if ctx.timed_out:
+            msg = "❌ Kimi fork 超时"
         elif fork_rc != 0 or not match:
             if fork_rc == 0:
                 fork_rc = 1
@@ -1528,10 +1615,10 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             print(msg, file=sys.stderr, flush=True)
             return fork_rc, 0, ""
         resume_sid = match.group(1)
-        ctx.sid_file.write_text(resume_sid + "\n", encoding="utf-8")
+        ctx.record_session(resume_sid)
     elif a.resume is not None:
         resume_sid = a.resume
-        ctx.sid_file.write_text(resume_sid + "\n", encoding="utf-8")
+        ctx.record_session(resume_sid)
 
     full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n"
     use_prompt_file = (len(full_prompt.encode("utf-8")) > KIMI_PROMPT_FILE_THRESHOLD
@@ -1551,11 +1638,13 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         if role == "meta" and etype == "session.resume_hint":
             new_sid = ev.get("session_id")
             if new_sid:
-                ctx.sid_file.write_text(str(new_sid) + "\n", encoding="utf-8")
+                ctx.record_session(str(new_sid))
+                ctx.record_status(etype)
             return
         if role == "error" or etype == "error":
             st["is_error"] = True
             msg = ev.get("message") or ev.get("content") or str(ev)
+            ctx.record_status(str(msg), error=True)
             ui.status("⚠️", f"错误: {str(msg)[:160]}")
             return
         if role != "assistant":
@@ -1600,10 +1689,123 @@ def _resolve_devin_sid(conn: sqlite3.Connection, sid: str) -> str:
     row = conn.execute("SELECT id FROM sessions WHERE id = ?", (sid,)).fetchone()
     if row:
         return str(row[0])
-    rows = conn.execute("SELECT id FROM sessions WHERE id LIKE ? ORDER BY id", (sid + "%",)).fetchall()
+    rows = conn.execute(
+        "SELECT id FROM sessions WHERE substr(id, 1, length(?)) = ? LIMIT 2", (sid, sid),
+    ).fetchall()
     if len(rows) == 1:
         return str(rows[0][0])
     return ""
+
+
+def _devin_main_chain(conn: sqlite3.Connection, sid: str) -> list[str]:
+    row = conn.execute("SELECT main_chain_id FROM sessions WHERE id = ?", (sid,)).fetchone()
+    if not row or row[0] in (None, ""):
+        return []
+    parents = {
+        str(key): str(parent) if parent is not None else ""
+        for key, parent in conn.execute(
+            "SELECT node_id, parent_node_id FROM message_nodes WHERE session_id = ?", (sid,)
+        ) if key not in (None, "")
+    }
+    chain = []
+    key = str(row[0])
+    while key and key in parents:
+        chain.append(key)
+        key = parents.pop(key)
+    return [] if key else chain[::-1]
+
+
+def _devin_messages(conn: sqlite3.Connection, sid: str, keys: list[str]) -> dict:
+    messages = {}
+    # Keep each query under SQLite's historical limit of 999 parameters.
+    for start in range(0, len(keys), 998):
+        batch = keys[start:start + 998]
+        params = ",".join("?" for _ in batch)
+        rows = conn.execute(
+            f"SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND node_id IN ({params})",
+            (sid, *batch),
+        )
+        for key, raw in rows:
+            try:
+                cm = json.loads(raw)
+            except (TypeError, ValueError):
+                cm = None
+            messages[str(key)] = (raw, cm) if isinstance(cm, dict) and isinstance(raw, str) else ("", {})
+    return messages
+
+
+def _devin_is_user_input(message: dict) -> bool:
+    metadata = message.get("metadata")
+    # Devin also stores internal model context as user-role messages.
+    return message.get("role") == "user" and (
+        not isinstance(metadata, dict) or metadata.get("is_user_input", True) is True
+    )
+
+
+def _devin_finish_reasons(message: dict) -> list:
+    metadata = message.get("metadata")
+    reasons = [message.get("finish_reason"), message.get("stop_reason")]
+    if isinstance(metadata, dict):
+        reasons.append(metadata.get("finish_reason"))
+    return reasons
+
+
+def _devin_is_tool_message(message: dict, reasons: list) -> bool:
+    if message.get("role") in ("tool", "function") or message.get("tool_calls") or message.get("function_call"):
+        return True
+    if any(reason in ("tool_calls", "tool_use", "function_call") for reason in reasons):
+        return True
+    blocks = message.get("content")
+    return isinstance(blocks, list) and any(
+        isinstance(block, dict) and block.get("type") in (
+            "tool_use", "tool_call", "tool_result", "server_tool_use", "function_call", "function_call_output",
+        ) for block in blocks
+    )
+
+
+def _devin_answer(message: dict, reasons: list) -> str:
+    if message.get("role") != "assistant" or message.get("phase") not in (None, "", "final_answer"):
+        return ""
+    if any(reason not in (None, "", "stop", "end_turn") for reason in reasons):
+        return ""
+    text = ANSI_RE.sub("", content_text(message.get("content")))
+    return text if text.strip() else ""
+
+
+def _devin_report(conn: sqlite3.Connection, sid: str, chain: list[str], baseline: set[str],
+                  prompt_node: str, prompt_texts: set[str], prompt_refs: set[str]) -> str:
+    body = ""
+    matched_prompt = ""
+    # Read the final snapshot in reverse, including rows already used for live progress.
+    # Stop at the first pre-launch ancestor, even if Devin moved to a different branch.
+    for end in range(len(chain), 0, -64):
+        batch = chain[max(0, end - 64):end]
+        messages = _devin_messages(conn, sid, batch)
+        for key in reversed(batch):
+            if key in baseline:
+                return body if matched_prompt else ""
+            raw, message = messages[key]
+            if not raw:
+                return ""
+            if _devin_is_user_input(message):
+                text = content_text(message.get("content")).strip()
+                if prompt_node:
+                    return body if key == prompt_node and text in prompt_texts else ""
+                if matched_prompt:
+                    if text == matched_prompt:
+                        return ""
+                elif not body or text not in prompt_texts:
+                    return ""
+                elif text in prompt_refs:
+                    return body
+                else:
+                    matched_prompt = text
+            elif not body:
+                reasons = _devin_finish_reasons(message)
+                if _devin_is_tool_message(message, reasons):
+                    return ""
+                body = _devin_answer(message, reasons)
+    return body if matched_prompt else ""
 
 
 def _devin_db_path() -> pathlib.Path:
@@ -1636,40 +1838,36 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     cmd = [bin_path, "--permission-mode", "dangerous", "--respect-workspace-trust", "false"]
     if ctx.model:
         cmd.extend(["--model", ctx.model])
-    if a.resume is not None:
-        cmd.extend(["-r", a.resume])
-
     db_path = _devin_db_path()
     db_uri = sqlite_readonly_uri(db_path.resolve()) if db_path.is_file() else None
     real_repo = os.path.realpath(ctx.repo)
     st = {
-        "sid": a.resume or "", "steps": 0, "nodes_seen": set(), "tool_seen": set(),
+        "sid": "", "steps": 0, "nodes_seen": set(), "tool_seen": set(), "prompt_node": "",
         "sid_written": False, "sid_locked": a.resume is not None,
-        "ambiguous": False, "db_warned": False, "last_poll": -1e9,
+        "ambiguous": False, "db_warned": False, "last_poll": -1e9, "show_events": True,
     }
     pre_sids = set()
-    pending = {}
+    report_text = ""
 
     def warn_db_once(exc: Exception) -> None:
         if not st["db_warned"]:
             st["db_warned"] = True
             ui.status("⚠️", f"Devin 会话数据库读取异常: {str(exc)[:160]}")
 
-    def _matches_prompt_ref(conn: sqlite3.Connection, cand_sid: str) -> bool:
-        for (chat,) in conn.execute(
-            "SELECT chat_message FROM message_nodes WHERE session_id = ?", (cand_sid,)
-        ):
-            raw = chat if isinstance(chat, str) else json.dumps(chat, ensure_ascii=False)
-            try:
-                cm = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(cm, dict) and cm.get("role") == "user":
-                if content_text(cm.get("content")).strip() in prompt_refs:
-                    return True
-        return False
+    def first_input(conn: sqlite3.Connection, sid: str, chain: list[str]) -> tuple[str, str]:
+        for start in range(0, len(chain), 64):
+            batch = chain[start:start + 64]
+            messages = _devin_messages(conn, sid, batch)
+            for key in batch:
+                raw, message = messages[key]
+                if not raw:
+                    return "", ""
+                if _devin_is_user_input(message):
+                    return key, content_text(message.get("content")).strip()
+        return "", ""
 
     def poll_once(conn: sqlite3.Connection, ev_out, final: bool) -> None:
+        nonlocal report_text
         conn.execute("BEGIN")
         if a.resume is None and not st["sid_locked"]:
             rows = conn.execute(
@@ -1680,73 +1878,28 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             if not candidates:
                 return
             if len(candidates) > 1 or (st["sid"] and st["sid"] != candidates[0]):
-                matched = [c for c in candidates if _matches_prompt_ref(conn, c)]
+                prompts = {c: first_input(conn, c, _devin_main_chain(conn, c))[1] for c in candidates}
+                refs = [c for c, text in prompts.items() if text in prompt_refs]
+                matched = refs
+                if final and not matched:
+                    matched = [c for c, text in prompts.items() if text and text in prompt_texts]
                 if len(matched) == 1:
-                    if st["sid"] and st["sid"] != matched[0]:
-                        pending.clear()
                     st["sid"] = matched[0]
-                    st["sid_locked"] = True
+                    st["sid_locked"] = bool(refs)
                 else:
-                    st["ambiguous"] = True
-                    pending.clear()
-                    ctx.sid_file.unlink(missing_ok=True)
-                    ui.status("⚠️", "无法确定本次 Devin 会话 ID（多个新会话），仅保留 stdout 报告")
+                    if final:
+                        st["ambiguous"] = True
                     return
             else:
                 st["sid"] = candidates[0]
 
         sid = st["sid"]
-        row = conn.execute("SELECT main_chain_id FROM sessions WHERE id = ?", (sid,)).fetchone()
-        main_id = row[0] if row else None
-        rows = conn.execute(
-            "SELECT node_id, parent_node_id FROM message_nodes WHERE session_id = ?", (sid,)
-        )
-        parents = {
-            str(key): str(parent) if parent is not None else ""
-            for key, parent in rows if key not in (None, "")
-        }
-
-        if main_id not in (None, ""):
-            chain = []
-            seen = set()
-            cur = str(main_id)
-            while cur in parents and cur not in seen:
-                seen.add(cur)
-                chain.append(cur)
-                cur = parents[cur]
-            chain.reverse()
-        else:
-            chain = list(parents)
-
-        if final and not st["sid_written"]:
-            # A buffered message may have been updated before Devin exited.
-            pending.clear()
-        unseen = [key for key in chain if key not in st["nodes_seen"]]
-        missing = [key for key in unseen if key not in pending]
-        # Keep each query under SQLite's historical limit of 999 parameters.
-        for start in range(0, len(missing), 998):
-            batch = missing[start:start + 998]
-            params = ",".join("?" for _ in batch)
-            rows = conn.execute(
-                f"SELECT node_id, chat_message FROM message_nodes WHERE session_id = ? AND node_id IN ({params})",
-                (sid, *batch),
-            )
-            for key, chat in rows:
-                raw = chat if isinstance(chat, str) else json.dumps(chat, ensure_ascii=False)
-                try:
-                    cm = json.loads(raw)
-                except json.JSONDecodeError:
-                    cm = None
-                pending[str(key)] = (raw, cm if isinstance(cm, dict) else {})
-        conn.rollback()
+        chain = _devin_main_chain(conn, sid) if sid else []
+        if not chain:
+            return
 
         if not st["sid_written"]:
-            user_text = ""
-            for key in unseen:
-                _, cm = pending[key]
-                if cm.get("role") == "user":
-                    user_text = content_text(cm.get("content")).strip()
-                    break
+            user_key, user_text = first_input(conn, sid, chain)
             if not user_text or user_text not in prompt_texts:
                 return
             if user_text in prompt_refs:
@@ -1755,16 +1908,30 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             # until the final poll unless the user message names our prompt file.
             if not final and not st["sid_locked"]:
                 return
-            ctx.sid_file.write_text(sid + "\n", encoding="utf-8")
+            ctx.record_session(sid)
             st["sid_written"] = True
+            st["prompt_node"] = user_key
+
+        if final:
+            report_text = _devin_report(conn, sid, chain, baseline, st["prompt_node"], prompt_texts, prompt_refs)
+        unseen = [key for key in chain if key not in st["nodes_seen"]]
+        messages = _devin_messages(conn, sid, unseen)
+        conn.rollback()
 
         for key in unseen:
-            raw, cm = pending.pop(key)
+            raw, cm = messages[key]
+            st["nodes_seen"].add(key)
+            if _devin_is_user_input(cm):
+                st["show_events"] = (
+                    key == st["prompt_node"] if a.resume is None else content_text(cm.get("content")).strip() in prompt_texts
+                )
+            if not raw or not st["show_events"]:
+                continue
             ev_out.write(raw.rstrip("\n") + "\n")
             ev_out.flush()
             if cm.get("role") == "assistant":
-                tools = cm.get("tool_calls") or []
                 think_txt = extract_thinking(cm)
+                tools = cm.get("tool_calls") or []
                 if tools:
                     txt = content_text(cm.get("content"))
                     if txt.strip():
@@ -1776,20 +1943,19 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     handle_tools(tools, ctx, ui, st, st["tool_seen"])
                 elif think_txt.strip():
                     ui.thought(think_txt)
-            st["nodes_seen"].add(key)
 
-    def poll_db(final: bool = False) -> None:
+    def poll_db(final: bool = False) -> bool:
         nonlocal db_path, db_uri
         if st["ambiguous"] or not db_ready:
-            return
+            return False
         now = time.monotonic()
         if not final and (now - st["last_poll"]) < DEVIN_POLL_INTERVAL:
-            return
+            return False
         st["last_poll"] = now
         if db_uri is None:
             db_path = _devin_db_path()
         if not db_path.is_file():
-            return
+            return False
         if db_uri is None:
             db_uri = sqlite_readonly_uri(db_path.resolve())
         try:
@@ -1797,7 +1963,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         except sqlite3.Error as exc:
             if "locked" not in str(exc) and "busy" not in str(exc):
                 warn_db_once(exc)
-            return
+            return False
         try:
             poll_once(conn, ev_out, final)
         except sqlite3.OperationalError as exc:
@@ -1806,23 +1972,31 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 warn_db_once(exc)
         except (sqlite3.DatabaseError, ValueError, TypeError, KeyError, OSError) as exc:
             warn_db_once(exc)
+        else:
+            return True
         finally:
             conn.close()
+        return False
 
-    db_ready = True
+    baseline = set()
+    db_ready = db_uri is not None or a.resume is None
     if db_uri is not None:
         try:
             conn = sqlite3.connect(db_uri, uri=True, timeout=0.5)
             try:
                 conn.execute("BEGIN")
-                pre_sids = {str(r[0]) for r in conn.execute("SELECT id FROM sessions")}
-                if a.resume is not None:
-                    st["sid"] = _resolve_devin_sid(conn, a.resume) or a.resume
-                    st["nodes_seen"] = {
-                        str(r[0]) for r in conn.execute(
-                            "SELECT node_id FROM message_nodes WHERE session_id = ?", (st["sid"],)
-                        )
-                    }
+                if a.resume is None:
+                    pre_sids = {str(r[0]) for r in conn.execute("SELECT id FROM sessions")}
+                else:
+                    sid = _resolve_devin_sid(conn, a.resume)
+                    if sid:
+                        baseline = {
+                            str(r[0]) for r in conn.execute(
+                                "SELECT node_id FROM message_nodes WHERE session_id = ?", (sid,)
+                            )
+                        }
+                        st["nodes_seen"].update(baseline)
+                        st["sid"] = sid
             finally:
                 conn.close()
         except sqlite3.Error as exc:
@@ -1830,8 +2004,10 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             warn_db_once(exc)
 
     if a.resume is not None:
-        ctx.sid_file.write_text(st["sid"] + "\n", encoding="utf-8")
-        st["sid_written"] = True
+        cmd.extend(["-r", st["sid"] or a.resume])
+        if st["sid"]:
+            ctx.record_session(st["sid"])
+            st["sid_written"] = True
 
     sink = RawSink()
     with private_prompt(ctx, full_prompt, ".txt") as prompt_file:
@@ -1849,22 +2025,40 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
                 select_timeout=1.0,
             )
-            if not ctx.missing_bin:
-                poll_db(final=True)
+            db_available = not ctx.missing_bin and poll_db(final=True)
 
-    raw_text = bytes(sink.data).decode("utf-8", errors="replace")
-    rc = write_report(ctx, raw_text, rc, ui)
+    if not db_available:
+        report_text = ""
+    if not report_text and not ctx.missing_bin:
+        if not db_available:
+            reason = "会话数据库不可用"
+        elif st["ambiguous"] or not st["sid_written"]:
+            reason = "无法确定本次会话归属"
+        else:
+            reason = "主链中未找到最终文本"
+        log_error(ctx, f"⚠️ Devin {reason}，回退到清理 ANSI 后的 stdout 报告")
+    body = report_text or ANSI_RE.sub("", bytes(sink.data).decode("utf-8", errors="replace"))
+    rc = write_report(ctx, body, rc, ui)
     return rc, st["steps"], ""
+
+
+def positive_seconds(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError("expected a finite number of seconds greater than zero")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Run a local coding CLI (codex/claude/qoder/kimi/devin) with live progress and isolated logs."
     )
-    ap.add_argument("backend", choices=BACKENDS, help="Worker backend to run")
+    ap.add_argument("backend", nargs="?", choices=BACKENDS, help="Worker backend to run or diagnose")
+    ap.add_argument("--doctor", action="store_true", help="Check configuration and CLI versions without running a task")
     ap.add_argument("-C", "-w", "--cd", "--cwd", dest="repo", default=".", help="Target repository / working directory")
     ap.add_argument("-d", "--out-dir", default="", help="Output directory (defaults to a new directory in the system temp folder)")
-    ap.add_argument("-o", "--out-file", default="", help="Override final report path (defaults to <out-dir>/out.md)")
+    ap.add_argument("-o", "--out-file", "--output", default="", help="Override final report path (defaults to <out-dir>/out.md)")
+    ap.add_argument("--timeout", type=positive_seconds, metavar="SECONDS", help="Time limit for the worker run")
     ap.add_argument("-m", "--model", default="", help="Model (backend-aware defaults when omitted)")
     ap.add_argument("-e", "--effort", default="", help="Reasoning effort (backend-aware defaults when omitted)")
     ap.add_argument("--tier", default="default", help="Codex service_tier (keep default unless user explicitly asks)")
@@ -1972,44 +2166,34 @@ def load_local_config(ap: argparse.ArgumentParser) -> tuple[pathlib.Path | None,
     return cfg_path, data
 
 
-def check_allowed_backend(ap: argparse.ArgumentParser, backend: str,
-                          cfg_path: pathlib.Path | None, config: dict) -> None:
+def allowed_backends(ap: argparse.ArgumentParser, cfg_path: pathlib.Path | None,
+                     config: dict) -> tuple[list[str], str]:
     env_allowed = os.environ.get("AGENT_WORKER_ALLOWED", "").strip()
     if env_allowed:
         if env_allowed in ("*", "all"):
-            return
+            return list(BACKENDS), "AGENT_WORKER_ALLOWED"
         allowed = [b.strip() for b in env_allowed.split(",") if b.strip()]
         unknown = [b for b in allowed if b not in BACKENDS]
         if unknown:
             ap.error(f"invalid backend(s) in AGENT_WORKER_ALLOWED: {', '.join(unknown)}")
-        if backend not in allowed:
-            ap.error(
-                f"backend '{backend}' is disabled by AGENT_WORKER_ALLOWED "
-                f"(allowed: {', '.join(allowed) or 'none'})"
-            )
-        return
+        return allowed, "AGENT_WORKER_ALLOWED"
 
     if "allowed_backends" not in config:
-        return
+        return list(BACKENDS), ""
     raw_list = config["allowed_backends"]
     if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
         ap.error(f"allowed_backends in {cfg_path} must be a list of backend names")
-        return
     allowed = [b.strip() for b in raw_list if b.strip()]
     unknown = [b for b in allowed if b not in BACKENDS]
     if unknown:
         ap.error(f"invalid backend(s) in {cfg_path} allowed_backends: {', '.join(unknown)}")
-    if backend not in allowed:
-        ap.error(
-            f"backend '{backend}' is disabled by {cfg_path} "
-            f"(allowed_backends: {', '.join(allowed) or 'none'})"
-        )
+    return allowed, str(cfg_path)
 
 
-def resolve_user_config(ap: argparse.ArgumentParser, args: argparse.Namespace,
+def resolve_user_config(ap: argparse.ArgumentParser, backend: str, override: bool | None,
                         cfg_path: pathlib.Path | None, config: dict) -> bool | None:
-    if args.include_user_config is not None:
-        return args.include_user_config
+    if override is not None:
+        return override
 
     env_value = os.environ.get("AGENT_WORKER_INCLUDE_USER_CONFIG", "").strip()
     if env_value:
@@ -2020,7 +2204,7 @@ def resolve_user_config(ap: argparse.ArgumentParser, args: argparse.Namespace,
         names = [name.strip() for name in env_value.split(",")]
         if any(name not in BACKENDS for name in names):
             ap.error("AGENT_WORKER_INCLUDE_USER_CONFIG must be a boolean or comma-separated backend names")
-        return args.backend in names
+        return backend in names
 
     if "include_user_config" in config:
         value = config["include_user_config"]
@@ -2028,80 +2212,370 @@ def resolve_user_config(ap: argparse.ArgumentParser, args: argparse.Namespace,
             return value
         if not isinstance(value, list) or any(name not in BACKENDS for name in value):
             ap.error(f"include_user_config in {cfg_path} must be a boolean or list of backend names")
-        if args.backend in value:
+        if backend in value:
             return True
     return None
 
 
-def read_codex_root_fallback(source: str) -> dict:
-    """Read the provider's simple root assignments on Python without tomllib."""
-    values = {}
+class _TomlTable(dict):
+    declared = False
+
+
+class _TomlTableArray(list):
+    pass
+
+
+def _toml_string(quoted: str) -> str:
+    if quoted.startswith(("'''", '"""')):
+        body = quoted[3:-3].removeprefix("\n")
+    else:
+        body = quoted[1:-1]
+    if quoted.startswith("'"):
+        return body
+
+    def unescape(match):
+        escape = match[0][1:]
+        if escape in TOML_ESCAPES:
+            return TOML_ESCAPES[escape]
+        if "\n" in escape:
+            return ""
+        if len(escape) in (5, 9):
+            code = int(escape[1:], 16)
+            if code <= 0x10FFFF and not 0xD800 <= code <= 0xDFFF:
+                return chr(code)
+        raise ValueError("Invalid TOML string escape")
+
+    return re.sub(r"\\(?:[ \t]*\n[ \t\n]*|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.|$)", unescape, body)
+
+
+def _toml_key_parts(path: str) -> tuple[str, ...]:
+    return tuple(_toml_string(key) if key.startswith(('"', "'")) else key for key in re.findall(TOML_KEY, path))
+
+
+def _toml_namespace(table: _TomlTable, path: list[str],
+                    dotted: list[_TomlTable] | None = None) -> _TomlTable:
+    for key in path:
+        value = table.setdefault(key, _TomlTable())
+        if dotted is None and isinstance(value, _TomlTableArray):
+            value = value[-1]
+        if not isinstance(value, _TomlTable) or (dotted is not None and value.declared):
+            raise ValueError("Conflicting TOML table")
+        if dotted is not None:
+            dotted.append(value)
+        table = value
+    return table
+
+
+def _toml_assignment(source: str, pos: int, table: _TomlTable, dotted: list[_TomlTable]) -> int:
+    match = TOML_ASSIGNMENT_RE.match(source, pos)
+    if not match:
+        raise ValueError("Invalid TOML assignment")
+    *parent, key = _toml_key_parts(match[1])
+    dest = _toml_namespace(table, parent, dotted)
+    if key in dest:
+        raise ValueError("Duplicate TOML key")
+    value, end = _toml_value(source, match.end())
+    dest[key] = value
+    return end
+
+
+def _toml_value(source: str, pos: int) -> tuple[object, int]:
+    string = TOML_STRING_RE.match(source, pos)
+    if string:
+        return _toml_string(string[0]), string.end()
+
+    if source.startswith(("[", "{"), pos):
+        inline = source[pos] == "{"
+        close = "}" if inline else "]"
+        skip_space = TOML_SPACE_RE if inline else TOML_ARRAY_SPACE_RE
+        value = _TomlTable() if inline else []
+        pos = skip_space.match(source, pos + 1).end()
+        dotted = []
+        while not source.startswith(close, pos):
+            if inline:
+                pos = _toml_assignment(source, pos, value, dotted)
+            else:
+                entry, pos = _toml_value(source, pos)
+                value.append(entry)
+            pos = skip_space.match(source, pos).end()
+            if source.startswith(close, pos):
+                break
+            if not source.startswith(",", pos):
+                raise ValueError("Expected TOML separator")
+            pos = skip_space.match(source, pos + 1).end()
+            if inline and source.startswith(close, pos):
+                raise ValueError("Unexpected comma in TOML inline table")
+        # A regular dict seals the inline table and its descendants.
+        return (dict(value) if inline else value), pos + 1
+
+    scalar = TOML_SCALAR_RE.match(source, pos)
+    token = scalar[0].rstrip(" \t")
+    if token in ("true", "false"):
+        value = token == "true"
+    elif TOML_INTEGER_RE.fullmatch(token):
+        value = int(token, 0 if token.startswith(("0x", "0o", "0b")) else 10)
+    elif TOML_FLOAT_RE.fullmatch(token):
+        value = float(token)
+    elif re.fullmatch(TOML_DATE, token):
+        value = datetime.date.fromisoformat(token)
+    elif (is_datetime := TOML_DATETIME_RE.fullmatch(token)) or re.fullmatch(TOML_TIME, token):
+        # Python 3.9–3.10 accepts exactly six digits of fractional seconds here.
+        iso = re.sub(r"\.([0-9]+)", lambda match: "." + match[1][:6].ljust(6, "0"), token)
+        if iso.endswith(("Z", "z")):
+            iso = iso[:-1] + "+00:00"
+        parse_iso = datetime.datetime.fromisoformat if is_datetime else datetime.time.fromisoformat
+        value = parse_iso(iso)
+    else:
+        raise ValueError("Invalid TOML value")
+    return value, scalar.end()
+
+
+def read_codex_provider_fallback(source: str) -> dict:
+    """Read TOML 1.0 on Python 3.9–3.10, where tomllib is unavailable."""
+    source = source.replace("\r\n", "\n")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", source):
+        raise ValueError("Invalid TOML control character")
+    config = table = _TomlTable()
+    dotted = []
     start = 0
     containers = []
     for token in TOML_VALUE_TOKEN_RE.finditer(source + "\n"):
         text = token[0]
         if text in ('"', "'"):
-            return {}  # Unterminated string.
+            raise ValueError("Unterminated TOML string")
         if text in ("[", "{"):
-            if text == "[" and not containers and not source[start:token.start()].strip():
-                header = source[token.start():].partition("\n")[0]
-                return values if re.fullmatch(r"\[.+\][ \t]*(?:#.*)?", header) else {}
             containers.append("]" if text == "[" else "}")
         elif text in ("]", "}"):
             if not containers or containers.pop() != text:
-                return {}
+                raise ValueError("Unmatched TOML delimiter")
         elif text == "\n" and not containers:
-            line = source[start:token.start()].strip()
+            line = source[start:token.start()].strip(" \t")
             start = token.end()
             if not line or line.startswith("#"):
                 continue
-            key, sep, value = line.partition("=")
-            key, value = key.strip(), value.strip()
-            if not sep or not key or not value or value.startswith("#"):
-                return {}
-            if key[0] in ('"', "'") and key[-1] == key[0]:
-                key = key[1:-1]
-            if key in CODEX_PROVIDER_KEYS:
-                if key in values:
-                    return {}
-                match = TOML_STRING_VALUE_RE.fullmatch(value)
-                if match:
-                    quoted = match[1]
-                    values[key] = json.loads(quoted) if quoted.startswith('"') else quoted[1:-1]
-                elif value.startswith(('"', "'")):
-                    return {}
-                else:
-                    values[key] = None
-    return {} if containers else values
+            if not line.startswith("["):
+                end = _toml_assignment(line, 0, table, dotted)
+                trailing = line[end:].lstrip(" \t")
+                if trailing and not trailing.startswith("#"):
+                    raise ValueError("Unexpected text after TOML value")
+                continue
+            # Dotted assignments may share a prefix in this table section.
+            # The prefix becomes closed to redeclaration upon leaving the section.
+            for namespace in dotted:
+                namespace.declared = True
+            dotted.clear()
+            match = TOML_TABLE_RE.fullmatch(line)
+            if not match:
+                raise ValueError("Invalid TOML table")
+            *parent, key = _toml_key_parts(match[1] if match[1] is not None else match[2])
+            dest = _toml_namespace(config, parent)
+            if match[2] is not None:
+                array = dest.setdefault(key, _TomlTableArray())
+                if not isinstance(array, _TomlTableArray):
+                    raise ValueError("Conflicting TOML array table")
+                table = _TomlTable()
+                array.append(table)
+            else:
+                table = dest.setdefault(key, _TomlTable())
+                if not isinstance(table, _TomlTable) or table.declared:
+                    raise ValueError("Conflicting TOML table")
+            table.declared = True
+    if containers:
+        raise ValueError("Unclosed TOML container")
+    return config
 
 
 def detect_codex_provider() -> str:
     try:
         codex_home = pathlib.Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
-        source = (codex_home / "config.toml").read_text(encoding="utf-8")
-        config = tomllib.loads(source) if tomllib is not None else read_codex_root_fallback(source)
+        source = (codex_home / "config.toml").read_bytes().decode("utf-8")
+        config = tomllib.loads(source) if tomllib is not None else read_codex_provider_fallback(source)
     except (OSError, ValueError, RuntimeError):
         return ""
 
-    provider = config.get("model_provider")
+    profiles, selected = config.get("profiles"), config.get("profile")
+    selected_profile = profiles.get(selected) if isinstance(profiles, dict) and isinstance(selected, str) else None
+    profile = selected_profile if isinstance(selected_profile, dict) else {}
+    provider = profile.get("model_provider", config.get("model_provider"))
     if isinstance(provider, str) and provider.strip() and provider.strip().lower() != "openai":
         # Keep arbitrary TOML strings on one line without terminal control characters.
         label = "".join(ch for ch in " ".join(provider.split()) if ch.isprintable())
         return label or "model_provider"
-    base_url = config.get("openai_base_url")
-    return "openai_base_url" if isinstance(base_url, str) and base_url.strip() else ""
+    base_url = profile.get("openai_base_url", config.get("openai_base_url"))
+    if isinstance(base_url, str) and base_url.strip():
+        return "openai_base_url"
+    providers = config.get("model_providers")
+    overrides = providers.get("openai") if isinstance(providers, dict) else None
+    if isinstance(overrides, dict):
+        if (any(isinstance(v, str) and v.strip() for v in (overrides.get(k) for k in CODEX_PROVIDER_STRINGS))
+                or any(isinstance(v, dict) and v for v in (overrides.get(k) for k in CODEX_PROVIDER_TABLES))
+                or any(isinstance(overrides.get(k), bool) for k in CODEX_PROVIDER_FLAGS)
+                or any(type(overrides.get(k)) is int for k in CODEX_PROVIDER_LIMITS)):
+            return "model_providers.openai"
+    return ""
 
 
-def isolated_auth_or_connection_failed(ctx: Ctx) -> bool:
-    if ctx.canceled or ctx.missing_bin or ctx.include_user_config or ctx.backend not in ISOLATED_BACKENDS:
-        return False
-    if ctx.auth_or_connection_error:
-        return True
+def probe_version(path: str, *, cwd=None, timeout=5.0) -> str:
+    deadline = time.monotonic() + timeout
+    proc, job = _popen_worker([path, "--version"], cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    reader = None
     try:
-        with ctx.stderr_file.open(encoding="utf-8", errors="replace") as log:
-            return any(AUTH_CONNECTION_RE.search(line) for line in log)
+        sink = RawSink(limit=16 * 1024)
+        reader = _ThreadedPipe(proc.stdout) if WINDOWS else _SelectorPipe(proc.stdout)
+        eof = False
+        while True:
+            wait = min(0.1, deadline - time.monotonic())
+            if wait <= 0:
+                return "版本探测超时"
+            if eof:
+                if proc.poll() is not None:
+                    break
+                time.sleep(wait)
+            else:
+                eof = reader.pump(sink, wait)
+        version = ANSI_RE.sub("", sink.data.decode("utf-8", errors="replace")).strip()
+        first_line = version.splitlines()[0][:200] if version else ""
+        if proc.returncode:
+            return f"版本探测失败 (exit {proc.returncode})" + (f" · {first_line}" if first_line else "")
+        return first_line or "未返回版本"
+    finally:
+        try:
+            if WINDOWS:
+                _terminate_tree(proc, job, force=True)
+            else:
+                _killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+        finally:
+            if isinstance(reader, _ThreadedPipe):
+                reader.close()
+                reader.thread.join(timeout=0.1)
+            else:
+                if reader is not None:
+                    reader.close()
+                proc.stdout.close()
+
+
+def run_doctor(ap, args, cfg_path, config, allowed) -> int:
+    print(f"Python {platform.python_version()} · {platform.system()} {platform.machine()}")
+    print(f"配置文件: {cfg_path or '已禁用'}")
+    print(f"allowed_backends: {', '.join(allowed) or '无'}")
+    for backend in (args.backend,) if args.backend else BACKENDS:
+        include = resolve_user_config(ap, backend, args.include_user_config, cfg_path, config)
+        provider = detect_codex_provider() if backend == "codex" else ""
+        keep_config = backend not in ISOLATED_BACKENDS or (bool(provider) if include is None else include)
+        config_mode = "保留" if keep_config else "隔离"
+        if provider and include is None:
+            config_mode += "（自动检测）"
+        print(f"{TITLES[backend]} · {'已启用' if backend in allowed else '已禁用'} · include_user_config: {config_mode}")
+        if backend == "codex":
+            print(f"  自定义 provider: {provider or '未检测到'}")
+        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin") else None
+        try:
+            path = resolve_bin(backend, cwd=cwd)
+        except _BackendNotFound:
+            print(f"  缺失: 请安装 {TITLES[backend]} CLI，并将 {BIN_NAMES[backend]} 加入 PATH"
+                  f" 或设置 AGENT_WORKER_{backend.upper()}_BIN。")
+            continue
+        try:
+            version = probe_version(path, cwd=cwd)
+        except OSError as exc:
+            version = f"版本探测失败 ({exc})"
+        print(f"  {path} · {version}")
+    return 0
+
+
+def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
+    has_progress = bool(ctx.work_started or steps or ctx.sid)
+    if (not ctx.canceled and not ctx.timed_out and not ctx.include_user_config
+            and ctx.backend in ISOLATED_BACKENDS and (ctx.is_review or not has_progress)
+            and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
+        return "当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试"
+    if not ctx.is_review and has_progress:
+        action = "先检查工作区改动和失败原因"
+        if ctx.sid and not ctx.a.ephemeral:
+            return action + "，再决定是否用 --resume 继续"
+        return action + "，确认已完成的步骤后再继续"
+    if ctx.timed_out:
+        return "检查超时前的输出，再决定是否调整 --timeout"
+    if ctx.canceled:
+        return "检查取消前的输出，再决定是否继续"
+    return "查看下方错误和日志，解决失败原因后再继续"
+
+
+def read_stderr_tail(path: pathlib.Path) -> str:
+    limit = 4096
+    try:
+        with path.open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(size - limit, 0))
+            content = ANSI_RE.sub("", log.read(limit).decode("utf-8", errors="replace")).strip()
+            if size > limit:
+                return f"（仅末尾 {limit} 字节）\n" + content
+            return content or "（无输出）"
     except OSError:
+        return "（无法读取）"
+
+
+def write_failure(ctx: Ctx, rc: int, state: str, steps: int, elapsed: str, action: str, tail: str) -> bool:
+    status = ctx.last_status.strip() or "（无）"
+    sid = ANSI_RE.sub("", ctx.sid)[:256] or "（无）"
+
+    def excerpt(block: str, limit: int) -> str:
+        encoded = "\n".join(f"    {line}" for line in block.splitlines()).encode("utf-8")
+        if len(encoded) > limit:
+            return "    …\n    " + encoded[-limit:].decode("utf-8", errors="ignore").lstrip()
+        return encoded.decode("utf-8")
+
+    body = (f"# 运行失败\n\n- 退出码: {rc}\n- 状态: {state}\n"
+            f"- 超时: {'是' if state == '超时' else '否'}\n- 已执行步数: {steps}\n- 耗时: {elapsed}\n"
+            f"- SID: {sid}\n- 下一步: {action}\n\n"
+            f"## 最后一条结构化错误或状态\n\n{excerpt(status, 1024)}\n\n"
+            f"## stderr.log 尾部\n\n{excerpt(tail, 4096)}\n")
+    try:
+        ctx.failure_file.write_text(body, encoding="utf-8")
+        return True
+    except OSError as exc:
+        log_error(ctx, f"❌ 无法写入失败摘要 {ctx.failure_file}: {exc}")
         return False
+
+
+def finish_run(ctx: Ctx, ui: UI, rc: int, steps: int = 0, cost: str = "") -> int:
+    if ctx.canceled:
+        rc = 128 + ctx.cancel_sig
+    elif ctx.timed_out:
+        rc = 124
+    try:
+        # The checkout or its output directory may have been cleaned by the worker.
+        ctx.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if ctx.sid and not ctx.a.ephemeral and not ctx.sid_file.exists():
+            ctx.record_session(ctx.sid)
+    except OSError as exc:
+        log_error(ctx, f"❌ 无法恢复运行记录: {exc}")
+    elapsed = ui.elapsed()
+    if ui.has_body:
+        safe_print(RULE_LINE)
+    action = ""
+    if rc == 0:
+        safe_print(format_timeline_block("✅", f"完成 · {steps} 步{cost}", elapsed))
+        safe_print(f"{TIMELINE_RAIL}    报告: {ctx.out_file}")
+    else:
+        state = "已取消" if ctx.canceled else "超时" if ctx.timed_out else "失败"
+        safe_print(format_timeline_block("❌", f"{state} (exit {rc}) · {steps} 步", elapsed))
+        if not ctx.missing_bin:
+            tail = read_stderr_tail(ctx.stderr_file)
+            action = failure_action(ctx, steps, tail)
+            if write_failure(ctx, rc, state, steps, elapsed, action, tail):
+                safe_print(f"{TIMELINE_RAIL}    失败摘要: {ctx.failure_file}")
+        if ctx.stderr_file.is_file():
+            safe_print(f"{TIMELINE_RAIL}    日志: {ctx.stderr_file}")
+        if action:
+            safe_print(f"{TIMELINE_RAIL}    提示: {action}")
+    try:
+        ctx.exit_file.write_text(f"{rc}\n", encoding="utf-8")
+    except OSError as exc:
+        log_error(ctx, f"❌ 无法写入退出码 {ctx.exit_file}: {exc}")
+    return rc
 
 
 def main() -> int:
@@ -2112,8 +2586,17 @@ def main() -> int:
     ap = build_parser()
     args = ap.parse_intermixed_args()
     cfg_path, config = load_local_config(ap)
-    check_allowed_backend(ap, args.backend, cfg_path, config)
-    args.include_user_config = resolve_user_config(ap, args, cfg_path, config)
+    allowed, allowed_source = allowed_backends(ap, cfg_path, config)
+    if args.doctor:
+        if args.prompt:
+            ap.error("--doctor does not accept a prompt")
+        return run_doctor(ap, args, cfg_path, config, allowed)
+    if args.backend is None:
+        ap.error("backend is required unless using --doctor")
+    if args.backend not in allowed:
+        label = "allowed" if allowed_source == "AGENT_WORKER_ALLOWED" else "allowed_backends"
+        ap.error(f"backend '{args.backend}' is disabled by {allowed_source} ({label}: {', '.join(allowed) or 'none'})")
+    args.include_user_config = resolve_user_config(ap, args.backend, args.include_user_config, cfg_path, config)
 
     if args.resume is not None and not args.resume.strip():
         ap.error("--resume requires a non-empty session ID")
@@ -2148,8 +2631,14 @@ def main() -> int:
     if not prompt_text.strip() and not fixed_review_target and not (args.backend == "codex" and is_review):
         ap.error("Prompt is required")
 
-    ctx = Ctx(args, is_review, fixed_review_target)
+    try:
+        ctx = Ctx(args, is_review, fixed_review_target)
+    except (ValueError, OSError, RuntimeError) as exc:
+        ap.error(str(exc))
     ctx.prompt = prompt_text
+    if is_review and not fixed_review_target and prompt_text.strip():
+        ctx.prompt = f"{prompt_text.rstrip()}\n\n{READ_ONLY_REVIEW}\n"
+    ui = UI(args.thinking)
 
     if not os.path.isdir(ctx.repo):
         msg = f"❌ 目标目录不存在或不是目录: {ctx.repo}"
@@ -2164,10 +2653,7 @@ def main() -> int:
             msg = f"❌ 无法准备输出报告路径 {ctx.out_file}: {exc}"
     if msg:
         log_error(ctx, msg, mode="w")
-        ctx.exit_file.write_text("2\n", encoding="utf-8")
-        return 2
-
-    ui = UI(args.thinking)
+        return finish_run(ctx, ui, 2)
 
     if args.resume is not None:
         mode_label = f"resume:{args.resume[:8]}"
@@ -2194,6 +2680,8 @@ def main() -> int:
     rc = 2
     steps = 0
     cost = ""
+    if args.timeout is not None:
+        ctx.deadline = time.monotonic() + args.timeout
     try:
         if ctx.backend == "codex":
             rc, steps, cost = run_codex(ctx, ui)
@@ -2214,27 +2702,7 @@ def main() -> int:
         write_report(ctx, "", rc, ui)
     except OSError as exc:
         log_error(ctx, f"❌ 运行失败: {exc}")
-    finally:
-        if ctx.canceled:
-            rc = 128 + ctx.cancel_sig
-        try:
-            ctx.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-            ctx.exit_file.write_text(f"{rc}\n", encoding="utf-8")
-        except OSError:
-            pass
-
-    if ui.has_body:
-        safe_print(RULE_LINE)
-    if rc == 0:
-        safe_print(format_timeline_block("✅", f"完成 · {steps} 步{cost}", ui.elapsed()))
-        safe_print(f"{TIMELINE_RAIL}    报告: {ctx.out_file}")
-    else:
-        state = "已取消" if ctx.canceled else "失败"
-        safe_print(format_timeline_block("❌", f"{state} (exit {rc}) · {steps} 步", ui.elapsed()))
-        safe_print(f"{TIMELINE_RAIL}    日志: {ctx.stderr_file}")
-        if isolated_auth_or_connection_failed(ctx):
-            safe_print(f"{TIMELINE_RAIL}    提示: 当前为隔离模式；若使用中转或自定义配置，请加 --include-user-config 重试")
-    return rc
+    return finish_run(ctx, ui, rc, steps, cost)
 
 
 if __name__ == "__main__":
