@@ -55,6 +55,8 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
       │    报告: /tmp/worker.qoder.A1b2C3/out.md
 ```
 
+> Note: Built-in worker instructions (progress hints, write guardrails, and read-only review notices) automatically match English or Chinese based on the prompt language; runner terminal labels stay in Chinese by default.
+
 ## Features
 
 - **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all five backends.

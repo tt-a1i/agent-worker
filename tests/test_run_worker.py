@@ -315,9 +315,11 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("model_reasoning_effort=high", argv)
 
     def test_review_then_resume_uses_confirmed_sid_and_switches_prompt_on_all_backends(self):
-        review_hint = "这是只读审查。"
-        progress_hint = "工具调用之间的过渡进度说明"
-        write_boundary = "不要执行 git commit 或 git push"
+        review_hint_en = "This is a read-only review."
+        progress_hint_en = "keep transitional progress notes to one brief sentence"
+        write_boundary_en = "do not run git commit or git push"
+        progress_hint_zh = "工具调用之间的过渡进度说明"
+        write_boundary_zh = "不要执行 git commit 或 git push"
         for backend in ("codex", "claude", "qoder", "kimi", "devin"):
             with self.subTest(backend=backend):
                 prompt_file = self.path("received-prompt")
@@ -369,14 +371,15 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(sid, "review-sid")
                 prompt = prompt_file.read_text(encoding="utf-8")
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
-                for text in ("please review", review_hint, "禁止创建、修改或删除", "快照或临时产物"):
+                for text in ("please review", review_hint_en, "Do not create, modify, or delete", "snapshots, or temporary artifacts"):
                     self.assertIn(text, prompt)
-                self.assertNotIn(write_boundary, prompt + " ".join(argv))
+                self.assertNotIn(write_boundary_en, prompt + " ".join(argv))
+                self.assertNotIn(write_boundary_zh, prompt + " ".join(argv))
                 if backend in ("claude", "qoder"):
-                    self.assertNotIn(progress_hint, prompt)
-                    self.assertEqual(sum(arg.count(progress_hint) for arg in argv), 1)
+                    self.assertNotIn(progress_hint_en, prompt)
+                    self.assertEqual(sum(arg.count(progress_hint_en) for arg in argv), 1)
                 if backend == "kimi":
-                    self.assertEqual(prompt.count(progress_hint), 1)
+                    self.assertEqual(prompt.count(progress_hint_en), 1)
 
                 fix = "解除上轮只读限制，转为可写修复并运行受影响验证。"
                 proc, resumed = self.run_cli(backend, mock, "--resume", sid, prompt=fix, env_extra=env)
@@ -385,8 +388,8 @@ class WorkerTests(unittest.TestCase):
                 prompt = prompt_file.read_text(encoding="utf-8")
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 self.assertIn(fix, prompt)
-                self.assertNotIn(review_hint, prompt + " ".join(argv))
-                self.assertIn(write_boundary, prompt + " ".join(argv))
+                self.assertNotIn(review_hint_en, prompt + " ".join(argv))
+                self.assertIn(write_boundary_zh, prompt + " ".join(argv))
                 if backend == "codex":
                     self.assertIn("resume", argv)
                     self.assertNotIn("review", argv)
@@ -397,8 +400,52 @@ class WorkerTests(unittest.TestCase):
                     flag = "-S" if backend == "kimi" else "-r"
                     self.assertEqual(argv[argv.index(flag) + 1], sid)
                 if backend in ("claude", "qoder"):
-                    self.assertNotIn(progress_hint, prompt)
-                    self.assertEqual(sum(arg.count(progress_hint) for arg in argv), 1)
+                    self.assertNotIn(progress_hint_zh, prompt)
+                    self.assertEqual(sum(arg.count(progress_hint_zh) for arg in argv), 1)
+
+    def test_initial_write_and_review_match_prompt_language(self):
+        for backend in ("codex", "qoder", "kimi"):
+            argv_file = self.dir / f"init-argv-{backend}.json"
+            prompt_file = self.dir / f"init-prompt-{backend}.txt"
+            mock = self.write_mock(backend, f"""
+                backend = {backend!r}
+                argv = sys.argv[1:]
+                if backend == "kimi":
+                    prompt = argv[argv.index("-p") + 1]
+                    if prompt.startswith("Read all instructions from "):
+                        path = prompt.split(" from ", 1)[1].rsplit(" and execute", 1)[0]
+                        with open(path, encoding="utf-8") as fh:
+                            prompt = fh.read()
+                else:
+                    prompt = sys.stdin.buffer.read().decode("utf-8")
+                with open(os.environ["MOCK_PROMPT_COPY"], "w", encoding="utf-8") as fh:
+                    fh.write(prompt)
+                if backend == "codex":
+                    print(json.dumps({{"type": "thread.started", "thread_id": "t1"}}))
+                elif backend == "kimi":
+                    print(json.dumps({{"type": "session.resume_hint", "role": "meta", "session_id": "k1"}}))
+                else:
+                    print(json.dumps({{"type": "result", "session_id": "q1", "result": "ok"}}))
+            """)
+            env = {"MOCK_ARGV": str(argv_file), "MOCK_PROMPT_COPY": str(prompt_file)}
+            # Initial English write run gets English guardrails, no Chinese instructions.
+            proc, _ = self.run_cli(backend, mock, prompt="fix the parser bug", env_extra=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            self.assertIn("do not run git commit or git push", combined)
+            self.assertNotIn("不要执行 git commit 或 git push", combined)
+            # Initial Chinese write run gets Chinese guardrails.
+            proc, _ = self.run_cli(backend, mock, prompt="修复解析器问题", env_extra=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            self.assertIn("不要执行 git commit 或 git push", combined)
+            self.assertNotIn("do not run git commit or git push", combined)
+            # Chinese read-only review gets Chinese review notice and no write boundaries.
+            proc, _ = self.run_cli(backend, mock, "--review", prompt="请审查这个改动", env_extra=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            self.assertIn("这是只读审查。", combined)
+            self.assertNotIn("不要执行 git commit 或 git push", combined)
 
     def test_nested_host_env_filtered_for_tasks_and_version_probes(self):
         markers = {

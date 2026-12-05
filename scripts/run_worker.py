@@ -40,14 +40,28 @@ TEST_BUILD_RE = re.compile(
     r"(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:test|build|check|lint|typecheck)|"
     r"swift\s+(?:build|test)|xcodebuild|tsc\b|run-tests|just\s+(?:t|l|test|check)|make\s+(?:test|check|build))\b"
 )
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 PROGRESS_HINT = "工具调用之间的过渡进度说明必须使用一句简短中文（不带 Markdown 标题或列表）；最终报告语言按用户任务要求。"
+PROGRESS_HINT_EN = (
+    "Between tool calls, keep transitional progress notes to one brief sentence in the prompt's language "
+    "(no Markdown headings or lists); write the final report in the language requested by the task."
+)
 DEFAULT_WRITE_BOUNDARIES = (
     "除非任务明确要求，否则不要执行 git commit 或 git push，"
     "不要读取或修改密钥/凭证，不要安装未请求的依赖，也不要在仓库内创建报告文件（最终回复会自动保存）。"
 )
+DEFAULT_WRITE_BOUNDARIES_EN = (
+    "Unless explicitly requested by the task, do not run git commit or git push, "
+    "do not read or modify secrets/credentials, do not install unrequested dependencies, "
+    "and do not create report files inside the repository (your final response is saved automatically)."
+)
 READ_ONLY_REVIEW = (
     "这是只读审查。禁止创建、修改或删除仓库中的任何文件，也禁止创建、修改或删除快照或临时产物。"
     "只做只读检查，并在最终回复中报告发现。"
+)
+READ_ONLY_REVIEW_EN = (
+    "This is a read-only review. Do not create, modify, or delete any files, snapshots, or temporary artifacts "
+    "in the repository. Inspect only and report your findings in your final response."
 )
 ANSI_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\x1b?\Z)"
                      r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|\x1b?\Z)"
@@ -620,6 +634,7 @@ class Ctx:
         self.is_review = is_review
         self.fixed_review_target = fixed_review_target
         self.prompt = ""
+        self.uses_cjk = False
         self.include_user_config = bool(args.include_user_config)
         self.auth_or_connection_error = False
         self.work_started = False
@@ -770,7 +785,9 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
 
 
 def worker_instructions(ctx: Ctx) -> str:
-    return PROGRESS_HINT if ctx.is_review else f"{PROGRESS_HINT} {DEFAULT_WRITE_BOUNDARIES}"
+    if ctx.uses_cjk:
+        return PROGRESS_HINT if ctx.is_review else f"{PROGRESS_HINT} {DEFAULT_WRITE_BOUNDARIES}"
+    return PROGRESS_HINT_EN if ctx.is_review else f"{PROGRESS_HINT_EN} {DEFAULT_WRITE_BOUNDARIES_EN}"
 
 
 def log_error(ctx: Ctx, msg: str, mode: str = "a") -> None:
@@ -2717,8 +2734,10 @@ def main() -> int:
     except (ValueError, OSError, RuntimeError) as exc:
         ap.error(str(exc))
     ctx.prompt = prompt_text
+    ctx.uses_cjk = bool(CJK_RE.search(prompt_text))
     if is_review and not fixed_review_target and prompt_text.strip():
-        ctx.prompt = f"{prompt_text.rstrip()}\n\n{READ_ONLY_REVIEW}\n"
+        review_notice = READ_ONLY_REVIEW if ctx.uses_cjk else READ_ONLY_REVIEW_EN
+        ctx.prompt = f"{prompt_text.rstrip()}\n\n{review_notice}\n"
     ui = UI(args.thinking)
 
     if not os.path.isdir(ctx.repo):
