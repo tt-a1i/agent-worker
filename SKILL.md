@@ -21,7 +21,7 @@ description: >-
 - **Backend defaults & launch policy** (routine & everyday Review-and-Fix → high-stakes `--review`):
   - `codex`: `-m` omitted → Codex's built-in default model (`-e medium` for routine work and everyday Review-and-Fix; reserve flagship models and `-e high` for architecture/security/high-stakes reviews or pre-release checks). Keep `service_tier=default`—never offer/use `fast`/`ultrafast` unless the user explicitly asks.
   - `claude`: `sonnet` (`-e medium`) for routine work and everyday Review-and-Fix; `--review` defaults to `opus` (`-e high`) for high-stakes review.
-  - `qoder`: default `DeepSeek-Flash` (`-e high`), or pass `-m <model>` / `-e medium` for everyday tasks and Review-and-Fix.
+  - `qoder`: default `Step-5` (`-e medium` for routine work and everyday Review-and-Fix; `--review` defaults to `-e high`), or pass `-m MiniMax-M4` for heavy multi-file engineering and high-stakes review.
   - `kimi`: `-m` omitted → `~/.kimi-code/config.toml` `default_model` (or pass explicit `-m <alias>`).
   - `devin`: default `swe-2-1-high` (or pass explicit `-m <model>`); `--fork` is unsupported.
   - **Launch directly without pre-start questionnaires**: pick sensible defaults and start immediately (briefly noting the chosen worker/model in your status update). Ask upfront **only** before using unrequested high-cost configurations (e.g., `opus` on long loops or accelerated tiers). Dial routine follow-ups back to routine defaults.

@@ -830,25 +830,26 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "review ok")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-q")
-        self.assertIn("🚀 Qoder · DeepSeek-Flash (high · review)", proc.stdout)
+        self.assertIn("🚀 Qoder · Step-5 (high · review)", proc.stdout)
         self.assertIn("1.25 credits", proc.stdout)
         self.assertIn("🧪", proc.stdout)
         argv = json.loads(argv_file.read_text())
-        self.assertEqual(argv[argv.index("-m") + 1], "DeepSeek-Flash")
+        self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "high")
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("project,local", argv)
 
-    def test_qoder_default_model_is_deepseek_flash(self):
+    def test_qoder_default_model_is_step_5(self):
         argv_file = self.dir / "qoder-default-argv.json"
         mock = self.write_mock("qoder", """
             print(json.dumps({"type": "result", "session_id": "s", "is_error": False, "result": "ok"}), flush=True)
         """)
         proc, _ = self.run_cli("qoder", mock, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("🚀 Qoder · DeepSeek-Flash (high)", proc.stdout)
+        self.assertIn("🚀 Qoder · Step-5 (medium)", proc.stdout)
         argv = json.loads(argv_file.read_text())
-        self.assertEqual(argv[argv.index("-m") + 1], "DeepSeek-Flash")
+        self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
+        self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
 
     def test_devin_default_model_is_swe_2_1_high(self):
         argv_file = self.dir / "devin-default-argv.json"

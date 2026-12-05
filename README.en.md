@@ -40,7 +40,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 `run_worker.py` streams calm, human-readable milestones to the background task panel while keeping noisy shell output and the full final report isolated in `$d/out.md`:
 
 ```text
-🚀 Qoder · DeepSeek-Flash (high) · my-repo
+🚀 Qoder · Step-5 (medium) · my-repo
 ──────────────────────────────────────────────────
 00:02 │ 💬 我先检查这两个文件的内容。
       │
@@ -102,7 +102,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | --- | --- | --- |
 | `codex` | Codex built-in default when `-m` is omitted (`-e medium`) | `-e high` (pass an explicit flagship `-m` for hard architecture/high-stakes review) |
 | `claude` | `sonnet` (`-e medium`) | `opus` (`-e high`) |
-| `qoder` | `DeepSeek-Flash` (`-e high`) | `DeepSeek-Flash` (`-e high`) |
+| `qoder` | `Step-5` (`-e medium`) | `Step-5` (`-e high`; pass `-m MiniMax-M4` for heavy/high-stakes tasks) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
 

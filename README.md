@@ -40,7 +40,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 在宿主后台任务面板中实时显示干净的人话进展（自动隐藏底层繁杂命令与长篇结项报告，完整报告单独写入 `out.md`）：
 
 ```text
-🚀 Qoder · DeepSeek-Flash (high) · my-repo
+🚀 Qoder · Step-5 (medium) · my-repo
 ──────────────────────────────────────────────────
 00:02 │ 💬 我先检查这两个文件的内容。
       │
@@ -102,7 +102,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | --- | --- | --- |
 | `codex` | 省略 `-m` 时使用本机 Codex 默认模型（`-e medium`） | `-e high`（高难度架构/高风险评审可显式指定旗舰 `-m`） |
 | `claude` | `sonnet`（`-e medium`） | `opus`（`-e high`） |
-| `qoder` | `DeepSeek-Flash`（`-e high`） | `DeepSeek-Flash`（`-e high`） |
+| `qoder` | `Step-5`（`-e medium`） | `Step-5`（`-e high`，重型/高风险任务可显式 `-m MiniMax-M4`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
 
