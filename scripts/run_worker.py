@@ -45,9 +45,9 @@ READ_ONLY_REVIEW = (
     "这是只读审查。禁止创建、修改或删除仓库中的任何文件，也禁止创建、修改或删除快照或临时产物。"
     "只做只读检查，并在最终回复中报告发现。"
 )
-ANSI_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)"
-                     r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c)"
-                     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[ -/]+[0-~]|\x1b[@-Z\\-_]")
+ANSI_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\x1b?\Z)"
+                     r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|\x1b?\Z)"
+                     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|\Z)|\x1b[ -/]+(?:[0-~]|\Z)|\x1b(?:[@-Z\\-_]|\Z)")
 RULE_LINE = "─" * 50
 BODY_WIDTH = 58
 TIMELINE_RAIL = "      │"
@@ -57,6 +57,10 @@ WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 BACKENDS = ("codex", "claude", "qoder", "kimi", "devin")
 TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin"}
 BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin"}
+NESTED_HOST_ENV = {
+    "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
+    "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
+}
 WINDOWS = os.name == "nt"
 FALLBACK_BINS = {
     "codex": [],
@@ -86,6 +90,7 @@ EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "W
 BASH_TOOLS = ("Bash", "Shell")
 TASK_TOOLS = ("Task", "Agent", "Subagent")
 
+LAST_OUTPUT_LIMIT = 2048
 CANCEL_GRACE = 5.0
 DRAIN_DEADLINE = 0.5
 KIMI_FORK_TIMEOUT = 30.0
@@ -615,6 +620,7 @@ class Ctx:
         self.auth_or_connection_error = False
         self.work_started = False
         self.last_status = ""
+        self.last_output = ""
         self.sid = ""
         self.missing_bin = False
         self.canceled = False
@@ -628,6 +634,14 @@ class Ctx:
         if not self.a.ephemeral:
             self.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             self.sid_file.write_text(sid + "\n", encoding="utf-8")
+
+    def record_output(self, text: str, *, last_line: bool = False) -> None:
+        visible = ANSI_RE.sub("", text).strip()
+        if visible:
+            if last_line:
+                visible = visible[max(visible.rfind("\n"), visible.rfind("\r")) + 1:]
+            # One extra character lets excerpt() detect truncation even for ASCII.
+            self.last_output = visible[-(LAST_OUTPUT_LIMIT + 1):]
 
     def record_status(self, detail: str, *, error: bool = False) -> None:
         detail = ANSI_RE.sub("", detail)
@@ -895,7 +909,7 @@ def _windows_batch_command(cmd, env):
     args = " ".join(quote(arg) for arg in cmd[1:])
     # Expand the whole command once so percent signs inside its values stay literal.
     env.update(AGENT_WORKER_BATCH_SCRIPT=script, AGENT_WORKER_BATCH_ARGS=args)
-    shell = env.get("COMSPEC") or os.path.join(env["SystemRoot"], "System32", "cmd.exe")
+    shell = env.get("COMSPEC") or os.path.join(env["SYSTEMROOT"], "System32", "cmd.exe")
     command = f'"{shell}" /d /s /v:off /c ""%AGENT_WORKER_BATCH_SCRIPT%" %AGENT_WORKER_BATCH_ARGS%"'
     if len(f'"{script}" {args}'.encode("utf-16-le")) // 2 >= 8191:
         raise OSError(errno.E2BIG, "Windows batch command exceeds the cmd.exe length limit")
@@ -906,13 +920,27 @@ class _WindowsLaunchError(OSError):
     pass
 
 
-def _popen_worker(cmd, **kwargs):
+def nested_host_env_keys(backend: str | None, env=None) -> list[str]:
+    markers = NESTED_HOST_ENV.get(backend, ())
+    if not markers:
+        return []
+    source = os.environ if env is None else env
+    return [key for key in source if (key.upper() if WINDOWS else key) in markers]
+
+
+def _popen_worker(cmd, *, backend: str | None = None, **kwargs):
+    env = kwargs.get("env")
+    drop_keys = nested_host_env_keys(backend, env)
+    if WINDOWS or drop_keys:
+        env = (os.environ if env is None else env).copy()
+        for key in drop_keys:
+            env.pop(key, None)
+        if WINDOWS:
+            env = {key.upper(): value for key, value in env.items()}
+            env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        kwargs["env"] = env
     if not WINDOWS:
         return subprocess.Popen(cmd, start_new_session=True, **kwargs), None
-    env = kwargs.get("env")
-    env = (os.environ if env is None else env).copy()
-    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
-    kwargs["env"] = env
     if _is_batch(cmd[0]):
         cwd = kwargs.get("cwd")
         cwd = os.getcwd() if cwd is None else os.fspath(cwd)
@@ -1058,6 +1086,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
         try:
             proc, job = _popen_worker(
                 cmd,
+                backend=getattr(ctx, "backend", None),
                 cwd=cwd,
                 stdin=subprocess.PIPE if feed_bytes is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -1299,6 +1328,9 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         etype = ev.get("type", "")
         if etype in ("item.started", "item.updated", "item.completed"):
             ctx.work_started = True
+            item = ev.get("item") or {}
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                ctx.record_output(item["text"])
         if etype == "thread.started":
             st["sid"] = ev.get("thread_id", "")
             if st["sid"]:
@@ -1393,6 +1425,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         if rc == 0 and st["is_error"]:
             rc = 1
         if stage.exists() and stage.stat().st_size > 0:
+            report_path = stage
             try:
                 try:
                     stage.replace(ctx.out_file)
@@ -1400,9 +1433,15 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     if exc.errno != errno.EXDEV:
                         raise
                     shutil.copy2(stage, ctx.out_file)
+                report_path = ctx.out_file
             except OSError as exc:
                 log_error(ctx, f"❌ 无法写入报告 {ctx.out_file}: {exc}")
                 rc = rc or 2
+            if rc or ctx.timed_out or ctx.canceled:
+                try:
+                    ctx.record_output(report_path.read_text(encoding="utf-8", errors="replace"))
+                except OSError as exc:
+                    log_error(ctx, f"无法读取 Codex 报告摘录 {report_path}: {exc}")
         elif st["last_agent_text"]:
             rc = write_report(ctx, st["last_agent_text"], rc, ui)
         elif rc == 0:
@@ -1484,9 +1523,12 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             for block in blocks:
                 if not isinstance(block, dict) or block.get("type") != "text":
                     continue
-                txt = block.get("text", "")
+                txt = block.get("text")
+                if not isinstance(txt, str) or not txt.strip():
+                    continue
+                ctx.record_output(txt)
                 key = (mid, txt.strip())
-                if txt.strip() and key not in st["seen_texts"]:
+                if key not in st["seen_texts"]:
                     st["seen_texts"].add(key)
                     st["last_assistant_text"] = txt
                     if mid in st["flushed_mids"] or has_tool or stop_reason == "tool_use":
@@ -1541,6 +1583,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             st["buffered_texts"].clear()
             if isinstance(ev.get("result"), str) and ev["result"].strip():
                 st["final_result_text"] = ev["result"]
+                ctx.record_output(ev["result"])
             if isinstance(ev.get("total_cost_usd"), (int, float)):
                 st["total_cost_usd"] = ev["total_cost_usd"]
             if ev.get("total_credits") is not None:
@@ -1595,10 +1638,13 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             timeout=KIMI_FORK_TIMEOUT,
         )
         fork_ran = True
-        combined = bytes(fork_sink.data).decode("utf-8", errors="replace")
+        stdout = fork_sink.data.decode("utf-8", errors="replace")
+        combined = stdout
         if ctx.stderr_file.exists():
             combined += ctx.stderr_file.read_text(encoding="utf-8", errors="replace")
         match = re.search(r"Forked to (session_\S+)", combined)
+        if fork_rc or not match or ctx.canceled:
+            ctx.record_output(stdout, last_line=True)
         if ctx.missing_bin:
             return 127, 0, ""
         if ctx.canceled:
@@ -1653,6 +1699,7 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             return
 
         txt = content_text(ev.get("content"))
+        ctx.record_output(txt)
         think_txt = extract_thinking(ev)
         tools = ev.get("tool_calls") or []
         if tools:
@@ -1775,8 +1822,10 @@ def _devin_answer(message: dict, reasons: list) -> str:
 
 
 def _devin_report(conn: sqlite3.Connection, sid: str, chain: list[str], baseline: set[str],
-                  prompt_node: str, prompt_texts: set[str], prompt_refs: set[str]) -> str:
+                  prompt_node: str, prompt_texts: set[str], prompt_refs: set[str]) -> tuple[str, str]:
     body = ""
+    last_output = ""
+    final_possible = True
     matched_prompt = ""
     # Read the final snapshot in reverse, including rows already used for live progress.
     # Stop at the first pre-launch ancestor, even if Devin moved to a different branch.
@@ -1785,29 +1834,35 @@ def _devin_report(conn: sqlite3.Connection, sid: str, chain: list[str], baseline
         messages = _devin_messages(conn, sid, batch)
         for key in reversed(batch):
             if key in baseline:
-                return body if matched_prompt else ""
+                return (body, last_output) if matched_prompt else ("", "")
             raw, message = messages[key]
             if not raw:
-                return ""
+                return "", ""
             if _devin_is_user_input(message):
                 text = content_text(message.get("content")).strip()
                 if prompt_node:
-                    return body if key == prompt_node and text in prompt_texts else ""
+                    return (body, last_output) if key == prompt_node and text in prompt_texts else ("", "")
                 if matched_prompt:
                     if text == matched_prompt:
-                        return ""
-                elif not body or text not in prompt_texts:
-                    return ""
+                        return "", ""
+                elif not last_output or text not in prompt_texts:
+                    return "", ""
                 elif text in prompt_refs:
-                    return body
+                    return body, last_output
                 else:
                     matched_prompt = text
-            elif not body:
+            elif not matched_prompt:
+                if (not last_output and message.get("role") == "assistant"
+                        and message.get("phase") in (None, "", "commentary", "final_answer")):
+                    last_output = ANSI_RE.sub("", content_text(message.get("content"))).strip()
+                if body or not final_possible:
+                    continue
                 reasons = _devin_finish_reasons(message)
                 if _devin_is_tool_message(message, reasons):
-                    return ""
-                body = _devin_answer(message, reasons)
-    return body if matched_prompt else ""
+                    final_possible = False
+                else:
+                    body = _devin_answer(message, reasons)
+    return (body, last_output) if matched_prompt else ("", "")
 
 
 def _devin_db_path() -> pathlib.Path:
@@ -1850,6 +1905,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     }
     pre_sids = set()
     report_text = ""
+    last_output = ""
 
     def warn_db_once(exc: Exception) -> None:
         if not st["db_warned"]:
@@ -1869,7 +1925,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         return "", ""
 
     def poll_once(conn: sqlite3.Connection, ev_out, final: bool) -> None:
-        nonlocal report_text
+        nonlocal report_text, last_output
         conn.execute("BEGIN")
         if a.resume is None and not st["sid_locked"]:
             rows = conn.execute(
@@ -1915,7 +1971,9 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             st["prompt_node"] = user_key
 
         if final:
-            report_text = _devin_report(conn, sid, chain, baseline, st["prompt_node"], prompt_texts, prompt_refs)
+            report_text, last_output = _devin_report(
+                conn, sid, chain, baseline, st["prompt_node"], prompt_texts, prompt_refs,
+            )
         unseen = [key for key in chain if key not in st["nodes_seen"]]
         messages = _devin_messages(conn, sid, unseen)
         conn.rollback()
@@ -2030,7 +2088,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             db_available = not ctx.missing_bin and poll_db(final=True)
 
     if not db_available:
-        report_text = ""
+        report_text = last_output = ""
     if not report_text and not ctx.missing_bin:
         if not db_available:
             reason = "会话数据库不可用"
@@ -2040,6 +2098,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             reason = "主链中未找到最终文本"
         log_error(ctx, f"⚠️ Devin {reason}，回退到清理 ANSI 后的 stdout 报告")
     body = report_text or ANSI_RE.sub("", bytes(sink.data).decode("utf-8", errors="replace"))
+    ctx.record_output(last_output or body, last_line=not last_output)
     rc = write_report(ctx, body, rc, ui)
     return rc, st["steps"], ""
 
@@ -2417,9 +2476,9 @@ def detect_codex_provider() -> str:
     return ""
 
 
-def probe_version(path: str, *, cwd=None, timeout=5.0) -> str:
+def probe_version(path: str, *, backend: str | None = None, cwd=None, timeout=5.0) -> str:
     deadline = time.monotonic() + timeout
-    proc, job = _popen_worker([path, "--version"], cwd=cwd, stdin=subprocess.DEVNULL,
+    proc, job = _popen_worker([path, "--version"], backend=backend, cwd=cwd, stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     reader = None
     try:
@@ -2472,6 +2531,9 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
         print(f"{TITLES[backend]} · {'已启用' if backend in allowed else '已禁用'} · include_user_config: {config_mode}")
         if backend == "codex":
             print(f"  自定义 provider: {provider or '未检测到'}")
+        nested_keys = nested_host_env_keys(backend)
+        if nested_keys:
+            print(f"  嵌套宿主变量: 已检测到 {', '.join(nested_keys)}（启动时将自动清理）")
         cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin") else None
         try:
             path = resolve_bin(backend, cwd=cwd)
@@ -2480,7 +2542,7 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
                   f" 或设置 AGENT_WORKER_{backend.upper()}_BIN。")
             continue
         try:
-            version = probe_version(path, cwd=cwd)
+            version = probe_version(path, backend=backend, cwd=cwd)
         except OSError as exc:
             version = f"版本探测失败 ({exc})"
         print(f"  {path} · {version}")
@@ -2524,9 +2586,11 @@ def write_failure(ctx: Ctx, rc: int, state: str, steps: int, elapsed: str, actio
     sid = ANSI_RE.sub("", ctx.sid)[:256] or "（无）"
 
     def excerpt(block: str, limit: int) -> str:
-        encoded = "\n".join(f"    {line}" for line in block.splitlines()).encode("utf-8")
+        encoded = "\n".join(f"    {line}" for line in block.splitlines()).encode("utf-8", errors="replace")
         if len(encoded) > limit:
-            return "    …\n    " + encoded[-limit:].decode("utf-8", errors="ignore").lstrip()
+            prefix = "    …\n    "
+            budget = limit - len(prefix.encode("utf-8"))
+            return prefix + encoded[-budget:].decode("utf-8", errors="ignore").lstrip()
         return encoded.decode("utf-8")
 
     body = (f"# 运行失败\n\n- 退出码: {rc}\n- 状态: {state}\n"
@@ -2534,8 +2598,11 @@ def write_failure(ctx: Ctx, rc: int, state: str, steps: int, elapsed: str, actio
             f"- SID: {sid}\n- 下一步: {action}\n\n"
             f"## 最后一条结构化错误或状态\n\n{excerpt(status, 1024)}\n\n"
             f"## stderr.log 尾部\n\n{excerpt(tail, 4096)}\n")
+    if ctx.last_output:
+        body += f"\n## 中断前最后输出摘录\n\n{excerpt(ctx.last_output, LAST_OUTPUT_LIMIT)}\n"
     try:
-        ctx.failure_file.write_text(body, encoding="utf-8")
+        with ctx.failure_file.open("w", encoding="utf-8", newline="\n") as report:
+            report.write(body)
         return True
     except OSError as exc:
         log_error(ctx, f"❌ 无法写入失败摘要 {ctx.failure_file}: {exc}")
@@ -2629,7 +2696,10 @@ def main() -> int:
             prompt_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
 
     if fixed_review_target and prompt_text.strip():
-        ap.error("--base/--commit/--uncommitted do not accept a prompt")
+        ap.error(
+            "--base/--commit/--uncommitted do not accept a prompt; "
+            "drop the target flag and state the diff scope in your --review prompt for a custom read-only review"
+        )
     if not prompt_text.strip() and not fixed_review_target and not (args.backend == "codex" and is_review):
         ap.error("Prompt is required")
 

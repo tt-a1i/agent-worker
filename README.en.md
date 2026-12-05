@@ -134,7 +134,7 @@ EOF
 
 ### Review-and-Fix
 
-After single-branch implementation, hand the branch to a different or stronger model in normal writable mode. Ask it to fix confirmed bugs, edge-case regressions, missing tests, and repository check violations in place, then rerun affected checks. Have it report requirement or architecture ambiguities and large out-of-scope changes. Pass the review directly when there are no findings.
+After single-branch implementation, hand the branch to a different backend using its standard model at `-e medium` (save flagship models and `-e high` for architecture, high-risk, or pre-release changes) in normal writable mode. Ask it to keep diffs minimal, focus on real correctness, security, regression, missing-test, and repository-check issues, fix confirmed bugs in place, and run one affected check pass on the default toolchain (leaving multi-version/OS matrices to CI), while skipping low-probability theoretical edge cases, unrelated refactors, and style nits. Have it report requirement or architecture ambiguities and large out-of-scope changes; pass the review directly when there are no findings. Stop after **one pass by default** once checks pass and the diff looks clean instead of bouncing across multi-round review/fix loops.
 
 ### Read-only review
 
@@ -175,7 +175,7 @@ Use `-d` to choose the output directory and `--output` (also `-o` or `--out-file
 | --- | --- |
 | `out.md` | Final report (the only file to read on success) |
 | `events.jsonl` | Raw backend event stream |
-| `failure.md` | Failure summary (except when the backend binary is missing) with exit code, status, progress, session ID, log tail, and next step |
+| `failure.md` | Failure summary (except when the backend binary is missing) with exit code, status, progress, session ID, log tail, next step, and the last output excerpt when available (up to 2048 bytes) |
 | `stderr.log` | Backend stderr. Consult it and `events.jsonl` for more detail. |
 | `sid` | New session ID (written only after confirmation; for `--resume`/`--fork`) |
 | `exit` | Final exit code |
@@ -186,7 +186,9 @@ After an isolated auth, connection, or provider failure, retry directly with `--
 
 ## Environment variables and local config
 
-Run `python3 scripts/run_worker.py --doctor` to check local configuration, CLI paths and versions, and Codex provider detection. Add a backend name, such as `--doctor codex`, to check one backend. The check requires no prompt or model call.
+Run `python3 scripts/run_worker.py --doctor` to check local configuration, CLI paths and versions, and Codex provider detection. Add a backend name, such as `--doctor codex`, to check one backend. The check also lists any nested host variable names it detects and requires no prompt or model call.
+
+Version probes and tasks use the same child environment rules. The runner removes `QODER_AGENT_SDK_ENTRYPOINT` for Qoder and `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, and `CLAUDE_CODE_SESSION_ID` for Claude. These rules also apply with `--include-user-config`. Authentication variables pass through to the child.
 
 | Variable / Config | Purpose |
 | --- | --- |

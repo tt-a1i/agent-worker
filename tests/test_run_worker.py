@@ -397,6 +397,34 @@ class WorkerTests(unittest.TestCase):
                     self.assertNotIn(progress_hint, prompt)
                     self.assertEqual(sum(arg.count(progress_hint) for arg in argv), 1)
 
+    def test_nested_host_env_filtered_for_tasks_and_version_probes(self):
+        markers = {
+            "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
+            "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
+        }
+        env = {key: "parent-marker" for keys in markers.values() for key in keys}
+        env.update(QODER_SDK_ACCESS_TOKEN="mock-token", QODER_PERSONAL_ACCESS_TOKEN="mock-pat",
+                   ANTHROPIC_API_KEY="mock-key", ANTHROPIC_BASE_URL="https://example.invalid")
+        for backend, removed in markers.items():
+            expected = {key: None if key in removed else value for key, value in env.items()}
+            mock = self.write_mock(backend, f"""
+                assert {{key: os.getenv(key) for key in {list(env)!r}}} == {expected!r}
+                if sys.argv[1:] == ["--version"]:
+                    print("filtered mock 1.0")
+                else:
+                    print(json.dumps({{"type": "result", "result": "filtered task"}}))
+            """)
+            with self.subTest(backend=backend):
+                doctor = self.run_argv(backend, mock, ["--doctor"], env_extra=env)
+                self.assertEqual(doctor.returncode, 0, doctor.stderr)
+                self.assertIn("filtered mock 1.0", doctor.stdout)
+                for key in removed:
+                    self.assertIn(key, doctor.stdout)
+                self.assertNotIn("parent-marker", doctor.stdout)
+                proc, outdir = self.run_cli(backend, mock, "--include-user-config", prompt="go", env_extra=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(self.read(outdir, "out.md"), "filtered task")
+
     def test_doctor_probes_only_versions_and_keeps_checkout_untouched(self):
         config = self.dir / "config.json"
         config.write_text('{"allowed_backends":["codex"], "include_user_config":false}', encoding="utf-8")
@@ -528,6 +556,57 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertIn(action, self.read(outdir, "failure.md"))
                 self.assertNotIn("--include-user-config", proc.stdout)
+
+    def test_failure_excerpt_keeps_latest_visible_output_for_each_stream(self):
+        text = "中🚀" * 500
+        colored = "\x1b[31m" + text + "\n结束\x1b[0m"
+        blank = "\x1b[32m \x1b[0m\x1b]0;unfinished title\x1b"
+        streams = {
+            "codex": [
+                {"type": "item.completed", "item": {"type": "agent_message", "text": "先前答复"}},
+                {"type": "item.updated", "item": {"type": "agent_message", "text": colored}},
+                {"type": "item.updated", "item": {"type": "agent_message", "text": blank}},
+            ],
+            "kimi": [
+                {"role": "assistant", "content": "先前答复"},
+                {"role": "assistant", "content": colored, "tool_calls": [{"id": "tool"}]},
+                {"role": "assistant", "content": blank},
+            ],
+            "claude": [
+                {"type": "assistant", "message": {"content": [{"type": "text", "text": colored}]}},
+                {"type": "result", "is_error": True, "result": blank},
+            ],
+            "qoder": [{"type": "result", "is_error": True, "result": colored}],
+        }
+        for backend, events in streams.items():
+            with self.subTest(backend=backend):
+                mock = self.write_mock(backend, f"""
+                    for event in {events!r}:
+                        print(json.dumps(event))
+                    sys.exit(7)
+                """)
+                proc, outdir = self.run_cli(backend, mock, prompt="go")
+                self.assertEqual(proc.returncode, 7, proc.stderr)
+                report = (outdir / "failure.md").read_bytes()
+                _, heading, excerpt = report.partition("## 中断前最后输出摘录\n\n".encode())
+                self.assertTrue(heading)
+                excerpt = excerpt.removesuffix(b"\n")
+                self.assertLessEqual(len(excerpt), 2048)
+                decoded = excerpt.decode("utf-8")
+                self.assertTrue(decoded.startswith("    …\n    "))
+                self.assertTrue(decoded.endswith("结束"))
+                self.assertNotIn("\x1b", decoded)
+                self.assertNotIn("�", decoded)
+
+    def test_codex_failure_excerpt_from_stage_without_message_event(self):
+        mock = self.write_mock("codex", """
+            with open(sys.argv[sys.argv.index("-o") + 1], "w", encoding="utf-8") as stage:
+                stage.write("仅写入报告的答复")
+            sys.exit(3)
+        """)
+        proc, outdir = self.run_cli("codex", mock, prompt="go")
+        self.assertEqual(proc.returncode, 3, proc.stderr)
+        self.assertIn("## 中断前最后输出摘录\n\n    仅写入报告的答复", self.read(outdir, "failure.md"))
 
     def test_failure_summary_limits_multiline_status_and_invalid_utf8(self):
         mock = self.write_mock("codex", """
@@ -844,6 +923,7 @@ class WorkerTests(unittest.TestCase):
     def test_kimi_fork_failure_preserves_exit_and_logs(self):
         mock = self.write_mock("kimi", """
             assert sys.argv[1] == "fork"
+            print("locating session\\nlast fork output", flush=True)
             print("fatal: cannot fork", file=sys.stderr, flush=True)
             sys.exit(int(os.environ["MOCK_EXIT"]))
         """)
@@ -857,7 +937,9 @@ class WorkerTests(unittest.TestCase):
                 log = self.read(outdir, "stderr.log")
                 self.assertIn("fatal: cannot fork", log)
                 self.assertIn("Kimi fork 失败", log)
-                self.assertIn("超时: 否", self.read(outdir, "failure.md"))
+                failure = self.read(outdir, "failure.md")
+                self.assertIn("超时: 否", failure)
+                self.assertTrue(failure.endswith("## 中断前最后输出摘录\n\n    last fork output\n"))
                 self.assertFalse((outdir / "sid").exists())
 
     def test_kimi_large_prompt_uses_file(self):
@@ -990,6 +1072,30 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dangerous")
         self.assertIn("--prompt-file", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "swe-2-1-high")
+
+    def test_devin_failure_excerpt_uses_only_current_turn_progress(self):
+        for prompt, expected in (("go", "即将运行测试"), ("other task", "stdout tail")):
+            with self.subTest(prompt=prompt):
+                db = self.init_devin_db()
+                mock = self.write_mock("devin", f"""
+                    db = sqlite3.connect(os.environ["AGENT_WORKER_DEVIN_DB"])
+                    with db:
+                        db.execute("INSERT INTO sessions VALUES (?,?,?,?)",
+                                   ("sid", os.path.realpath(os.getcwd()), time.time(), "tool"))
+                        db.executemany("INSERT INTO message_nodes VALUES (?,?,?,?)", [
+                            ("user", None, "sid", json.dumps({{"role": "user", "content": {prompt!r}}})),
+                            ("tool", "user", "sid", {tool_node("test.py", text="即将运行测试")!r}),
+                        ])
+                    db.close()
+                    print("stdout first line")
+                    print("stdout tail")
+                    sys.exit(4)
+                """)
+                proc, outdir = self.run_cli("devin", mock, prompt="go", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)})
+                self.assertEqual(proc.returncode, 4, proc.stderr)
+                self.assertEqual(self.read(outdir, "out.md").splitlines(), ["stdout first line", "stdout tail"])
+                excerpt = self.read(outdir, "failure.md").split("## 中断前最后输出摘录\n\n")[1]
+                self.assertEqual(excerpt, f"    {expected}\n")
 
     def test_devin_stdout_fallback_strips_ansi_and_explains_why(self):
         for mode, reason in (("missing", "会话数据库不可用"), ("empty", "主链中未找到最终文本")):
@@ -1479,6 +1585,7 @@ class WorkerTests(unittest.TestCase):
         proc, _ = self.run_cli("codex", mock, "--base", "main", stdin_text=text)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("do not accept a prompt", proc.stderr)
+        self.assertIn("diff scope in your --review prompt", proc.stderr)
 
         with tempfile.TemporaryFile() as stdin:
             stdin.write(text.encode("utf-8"))
@@ -1886,11 +1993,36 @@ class RunnerUnitTests(unittest.TestCase):
                         ('model_provider = "custom"\n[mcp_servers.test]\n[mcp_servers.test]', ""),
                         ('model_provider = "custom"\na.b = 1\n[a]\nother = 2', ""),
                         ('model_provider = "custom"\na = {b = 1}\n[a.c]\nother = 2', ""),
-                        ('model_provider = "custom"\na = {b = 1,}', ""),
+                        ('model_provider = "custom"\na = {b = 1,,}', ""),
                     ):
                         with self.subTest(parser=parser_name, source=source):
                             config.write_bytes(source.encode("utf-8"))
                             self.assertEqual(worker.detect_codex_provider(), expected)
+                    # TOML 1.1 (Python 3.15+ tomllib) allows trailing commas in inline tables; TOML 1.0 fallback rejects them.
+                    trailing_comma = 'model_provider = "custom"\na = {b = 1,}'
+                    config.write_bytes(trailing_comma.encode("utf-8"))
+                    if parser is None:
+                        expected_tc = ""
+                    else:
+                        try:
+                            parser.loads(trailing_comma)
+                            expected_tc = "custom"
+                        except ValueError:
+                            expected_tc = ""
+                    with self.subTest(parser=parser_name, source=trailing_comma):
+                        self.assertEqual(worker.detect_codex_provider(), expected_tc)
+
+    def test_nested_host_env_case_matching_and_backend_scope(self):
+        env = {"ClaudeCode": "parent", "CLAUDECODE": "another", "CLAUDE_CODE_session_ID": "sid",
+               "ANTHROPIC_API_KEY": "keep", "qoder_agent_sdk_entrypoint": "sdk"}
+        for windows in (False, True):
+            with self.subTest(windows=windows), patch.object(self.worker, "WINDOWS", windows):
+                self.assertCountEqual(self.worker.nested_host_env_keys("claude", env),
+                                      ("ClaudeCode", "CLAUDECODE", "CLAUDE_CODE_session_ID") if windows else ("CLAUDECODE",))
+                self.assertEqual(self.worker.nested_host_env_keys("qoder", env),
+                                 ["qoder_agent_sdk_entrypoint"] if windows else [])
+                for backend in ("codex", "kimi", "devin", None):
+                    self.assertEqual(self.worker.nested_host_env_keys(backend, env), [])
 
     def test_windows_backend_lookup_skips_implicit_current_directory(self):
         worker = self.worker
@@ -1978,6 +2110,26 @@ class RunnerUnitTests(unittest.TestCase):
                     log = ctx.stderr_file.read_text(encoding="utf-8")
                     self.assertIn("cmd.exe 不支持 UNC 工作目录", log)
                     self.assertIn(cwd or r"\\server\share\inherited", log)
+
+    def test_windows_batch_launch_filters_explicit_env_without_changing_caller(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp:
+            script = pathlib.Path(temp) / "mock.cmd"
+            script.touch()
+            env = {"SystemRoot": temp, "ClaudeCode": "parent", "cLaUdEcOdE": "duplicate",
+                   "PythonUtf8": "0", "PythonIoEncoding": "cp1252", "QODER_SDK_ACCESS_TOKEN": "keep"}
+            original = env.copy()
+            with patch.object(worker, "WINDOWS", True), patch.object(worker, "_WindowsJob"), \
+                    patch.object(worker, "_resume_windows_process"), patch.object(subprocess, "Popen") as spawn, \
+                    patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True):
+                worker._popen_worker([str(script)], backend="claude", cwd=temp, env=env)
+            child = spawn.call_args.kwargs["env"]
+            self.assertEqual(env, original)
+            self.assertNotIn("CLAUDECODE", {key.upper() for key in child})
+            self.assertEqual(child["PYTHONUTF8"], "1")
+            self.assertEqual(child["PYTHONIOENCODING"], "utf-8")
+            self.assertEqual(child["QODER_SDK_ACCESS_TOKEN"], "keep")
+            self.assertEqual(spawn.call_args.kwargs["executable"], os.path.join(temp, "System32", "cmd.exe"))
 
     def test_windows_job_creation_failure_prevents_launch(self):
         worker = self.worker
