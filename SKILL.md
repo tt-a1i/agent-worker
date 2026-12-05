@@ -23,16 +23,21 @@ description: >-
 | Backend | Routine & Review-and-Fix | High-Stakes / `--review` | Notes |
 |---|---|---|---|
 | `codex` | Built-in default (`-m` omitted), `-e medium` | `-e high` (pass `-m <flagship>` for architecture/pre-release) | Keep `service_tier=default` unless user asks for `fast`/`ultrafast` |
-| `claude` | `sonnet`, `-e medium` | `opus`, `-e high` | `--review` auto-defaults to `opus` / `high` |
+| `claude` | `sonnet`, `-e medium` | `opus`, `-e high` | Supports `--ephemeral`, `--resume`, `--fork` |
 | `qoder` | `Step-5`, `-e medium` | `Step-5`, `-e high` (or `-m MiniMax-M4` for heavy tasks) | Supports `--ephemeral`, `--resume`, `--fork` |
 | `kimi` | `~/.kimi-code/config.toml` `default_model` | Explicit `-m <alias>` if needed | No `--ephemeral` |
 | `devin` | `swe-2-1-high` (or `-m swe-2-1-medium`) | `-m swe-2-1-xhigh` / `swe-2-1-max` if needed | No `--fork`, no `--ephemeral` |
+
+`--review` automatically defaults to `-e high` on `codex`/`claude`/`qoder` (and `opus` on `claude`).
 
 ## 2. Core Commands
 
 Resolve `<skill-dir>` to this file's directory. Run `python3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on macOS/Linux, or `py -3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on Windows.
 
-- **Key flags**: `-C <repo>`, `-d <out-dir>` (defaults to a fresh system temp dir; use a new dir per run so stale `out.md` is never misread), `-o <out-file>` (overrides `out.md`), `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--review`, `--resume <sid>` / `--fork <sid>`, `--ephemeral`, `--include-user-config` / `--ignore-user-config` (`codex`/`claude`/`qoder`; Codex auto-keeps user config on custom providers), `--thinking <auto|on|off>` (UI reasoning preview), `--doctor [backend]` (checks local config & CLI versions with no model call).
+- **Key flags**:
+  - **Paths & output**: `-C <repo>`, `-d <out-dir>` (defaults to a fresh system temp dir; use a new dir per run so stale `out.md` is never misread), `-o <out-file>` (overrides `out.md`).
+  - **Model & limits**: `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--thinking <auto|on|off>` (UI reasoning preview).
+  - **Mode, config & checks**: `--review`, `--resume <sid>` / `--fork <sid>`, `--ephemeral`, `--include-user-config` / `--ignore-user-config` (`codex`/`claude`/`qoder`; Codex auto-keeps user config on custom providers), `--doctor [backend]` (local config & CLI version check, no model call).
 - **Process ownership**: run each worker in its own native background tool call (or sequentially in foreground if unsupported). Never detach with `&` + `sleep` polling or multiplex multiple workers in one shell command.
 - **Reading outcomes**:
   - On exit `0`: read the exact report path printed in the summary.
@@ -63,12 +68,12 @@ When remaining risk or uncertainty justifies a second pass, hand the branch to a
 
 ### Read-only Review
 
-Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request.
+Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request. Only Codex custom `--review` enforces an OS read-only sandbox (`--sandbox read-only`); Codex native diff review and other backends rely on CLI/prompt instructions, so supply an OS sandbox if hard enforcement is required.
 ```bash
 # Codex native diff review (--base / --commit / --uncommitted take no prompt):
 python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --review --base "$base"
 
-# Custom prompt review (Codex enforces --sandbox read-only; other backends get a read-only prompt instruction; add --ephemeral only if you will not --resume):
+# Custom prompt review (add --ephemeral only if you will not --resume):
 python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" --review <<'EOF'
 Inspect git diff <base>...HEAD (or verify the plan against the codebase) and report real bugs, regressions, and missing edge cases.
 EOF
@@ -82,12 +87,12 @@ EOF
 
 ## 3. Guardrails, Safety & Host Acceptance
 
-- **Default safety boundaries**: the runner does not auto-inject these into normal write prompts, so state applicable limits in your prompt—unless the user explicitly asks otherwise, workers must leave changes uncommitted (never `git commit` or `git push`), never read or modify secrets/credentials, avoid installing unrequested dependencies, and never create report files inside `$repo`.
+- **Default safety boundaries**: normal write runs automatically append conditional guardrails (unless explicitly requested by the task: do not `git commit`/`git push`, do not read/modify secrets or credentials, do not install unrequested dependencies, and do not create report files inside `$repo`). Explicit task permissions override these defaults; for hard isolation, use an OS sandbox.
 - **Minimal diff & scoped verification**: stay tightly scoped to the goal. Run targeted non-interactive checks while iterating, then one affected check pass on the default local toolchain at the end (leave multi-version/OS matrices to CI). Update required snapshots/generated files in write mode. Ask the worker to report exact commands run, unusual toolchain paths, unverified areas, and any out-of-scope edits.
 - **Host acceptance before reporting done**:
   1. Inspect changes according to the stopping point: for uncommitted work, run `git status --short` and `git diff HEAD` (plus check untracked files) to cover staged, unstaged, and stray files; for commits or PRs, inspect `git diff <base>..HEAD`. Confirm no unintended edits, secrets, or stray report files remain.
   2. Check that the worker's report includes concrete verification commands and results; if evidence is missing, affected checks were skipped, or you made follow-up edits in the host, run the key local checks yourself before declaring completion.
 - **Language**: write delegated prompts in the user's conversation language and ask the worker to write its final report in that same language (keep code, symbols, file paths, commands, and raw errors verbatim).
 - **Parallelism & `git worktree`**:
-  - **Read-only fan-out**: run concurrent reviews on the same checkout in separate native background calls (only Codex custom `--review` enforces an OS read-only sandbox; Codex native diff review and other backends rely on the CLI/prompt, so supply an OS sandbox if hard enforcement is required).
+  - **Read-only fan-out**: run concurrent reviews on the same checkout in separate native background calls (see Read-only Review above for sandbox differences).
   - **Write tasks**: one writer per checkout. Batch related edits; queue feedback while active and check liveness after host timeouts. Use external `git worktree` checkouts only for long, orthogonal changes with cheap test setup, then integrate sequentially, rebuild any shared generated artifacts, rerun affected checks, and clean up worktrees and `$d` dirs.

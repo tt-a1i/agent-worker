@@ -41,6 +41,10 @@ TEST_BUILD_RE = re.compile(
     r"swift\s+(?:build|test)|xcodebuild|tsc\b|run-tests|just\s+(?:t|l|test|check)|make\s+(?:test|check|build))\b"
 )
 PROGRESS_HINT = "工具调用之间的过渡进度说明必须使用一句简短中文（不带 Markdown 标题或列表）；最终报告语言按用户任务要求。"
+DEFAULT_WRITE_BOUNDARIES = (
+    "除非任务明确要求，否则不要执行 git commit 或 git push，"
+    "不要读取或修改密钥/凭证，不要安装未请求的依赖，也不要在仓库内创建报告文件（最终回复会自动保存）。"
+)
 READ_ONLY_REVIEW = (
     "这是只读审查。禁止创建、修改或删除仓库中的任何文件，也禁止创建、修改或删除快照或临时产物。"
     "只做只读检查，并在最终回复中报告发现。"
@@ -765,6 +769,10 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
     return args.model or "", ""
 
 
+def worker_instructions(ctx: Ctx) -> str:
+    return PROGRESS_HINT if ctx.is_review else f"{PROGRESS_HINT} {DEFAULT_WRITE_BOUNDARIES}"
+
+
 def log_error(ctx: Ctx, msg: str, mode: str = "a") -> None:
     try:
         with ctx.stderr_file.open(mode, encoding="utf-8") as log:
@@ -1293,7 +1301,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     if auto_provider or a.thinking != "off":
         cmd.extend(["-c", "model_reasoning_summary=concise"])
     if not ctx.is_review:
-        cmd.extend(["-c", f"developer_instructions={PROGRESS_HINT}"])
+        cmd.extend(["-c", f"developer_instructions={worker_instructions(ctx)}"])
 
     if a.resume is not None:
         cmd.extend(["resume", "--json", "-o", str(stage), a.resume, "-"])
@@ -1456,17 +1464,18 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     backend = ctx.backend
     cwd = ctx.repo if backend == "claude" else None
     bin_path = resolve_bin(backend, cwd=cwd)
+    instructions = worker_instructions(ctx)
     if backend == "claude":
         cmd = [
             bin_path, "-p", "--verbose", "--output-format", "stream-json",
             "--dangerously-skip-permissions", "--model", ctx.model,
-            "--effort", ctx.effort, "--append-system-prompt", PROGRESS_HINT,
+            "--effort", ctx.effort, "--append-system-prompt", instructions,
         ]
     else:
         cmd = [
             bin_path, "-p", "-w", ctx.repo, "--dangerously-skip-permissions",
             "--output-format", "stream-json", "-m", ctx.model,
-            "--reasoning-effort", ctx.effort, "--append-system-prompt", PROGRESS_HINT,
+            "--reasoning-effort", ctx.effort, "--append-system-prompt", instructions,
         ]
     if not ctx.include_user_config:
         cmd.extend(["--strict-mcp-config", "--setting-sources", "project,local"])
@@ -1668,7 +1677,7 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         resume_sid = a.resume
         ctx.record_session(resume_sid)
 
-    full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n"
+    full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{worker_instructions(ctx)}]\n"
     use_prompt_file = (len(full_prompt.encode("utf-8")) > KIMI_PROMPT_FILE_THRESHOLD
                        or (WINDOWS and _is_batch(bin_path)))
 
@@ -1890,7 +1899,7 @@ def sqlite_readonly_uri(path: pathlib.Path) -> str:
 def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
     bin_path = resolve_bin("devin", cwd=ctx.repo)
-    full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{PROGRESS_HINT}]\n"
+    full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{worker_instructions(ctx)}]\n"
 
     cmd = [bin_path, "--permission-mode", "dangerous", "--respect-workspace-trust", "false"]
     if ctx.model:

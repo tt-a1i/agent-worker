@@ -317,6 +317,7 @@ class WorkerTests(unittest.TestCase):
     def test_review_then_resume_uses_confirmed_sid_and_switches_prompt_on_all_backends(self):
         review_hint = "这是只读审查。"
         progress_hint = "工具调用之间的过渡进度说明"
+        write_boundary = "不要执行 git commit 或 git push"
         for backend in ("codex", "claude", "qoder", "kimi", "devin"):
             with self.subTest(backend=backend):
                 prompt_file = self.path("received-prompt")
@@ -370,6 +371,7 @@ class WorkerTests(unittest.TestCase):
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 for text in ("please review", review_hint, "禁止创建、修改或删除", "快照或临时产物"):
                     self.assertIn(text, prompt)
+                self.assertNotIn(write_boundary, prompt + " ".join(argv))
                 if backend in ("claude", "qoder"):
                     self.assertNotIn(progress_hint, prompt)
                     self.assertEqual(sum(arg.count(progress_hint) for arg in argv), 1)
@@ -384,6 +386,7 @@ class WorkerTests(unittest.TestCase):
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 self.assertIn(fix, prompt)
                 self.assertNotIn(review_hint, prompt + " ".join(argv))
+                self.assertIn(write_boundary, prompt + " ".join(argv))
                 if backend == "codex":
                     self.assertIn("resume", argv)
                     self.assertNotIn("review", argv)
