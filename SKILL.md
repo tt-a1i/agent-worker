@@ -12,55 +12,63 @@ description: >-
 
 # Agent Worker
 
-## 1. Delegation, Backend Choice & Quota Discipline
+## 1. Delegation & Backend Defaults
 
-- **When to delegate vs. edit directly**:
-  - **Delegate** iterative edit-test-fix loops, multi-file changes/refactors, or independent plan/diff review.
-  - **Edit directly in the host**—even when acting as an "orchestrator" or following up on a Worker-authored PR/branch (unless the user explicitly forbids host edits)—when target lines and fix are already clear (5–10 line tweaks, constants/thresholds/copy, small review nits, or running one known command).
-- **Avoid self-delegation**: default to a *different* CLI than the current host unless the user explicitly asks for a fresh isolated worker of the same CLI (if `~/.config/agent-worker/config.json` restricts `allowed_backends`, pick from those).
-- **Backend defaults & launch policy** (routine & everyday Review-and-Fix → high-stakes `--review`):
-  - `codex`: `-m` omitted → Codex's built-in default model (`-e medium` for routine work and everyday Review-and-Fix; reserve flagship models and `-e high` for architecture/security/high-stakes reviews or pre-release checks). Keep `service_tier=default`—never offer/use `fast`/`ultrafast` unless the user explicitly asks.
-  - `claude`: `sonnet` (`-e medium`) for routine work and everyday Review-and-Fix; `--review` defaults to `opus` (`-e high`) for high-stakes review.
-  - `qoder`: default `Step-5` (`-e medium` for routine work and everyday Review-and-Fix; `--review` defaults to `-e high`), or pass `-m MiniMax-M4` for heavy multi-file engineering and high-stakes review.
-  - `kimi`: `-m` omitted → `~/.kimi-code/config.toml` `default_model` (or pass explicit `-m <alias>`).
-  - `devin`: default `swe-2-1-high` (or pass explicit `-m <model>`); `--fork` is unsupported.
-  - **Launch directly without pre-start questionnaires**: pick sensible defaults and start immediately (briefly noting the chosen worker/model in your status update). Ask upfront **only** before using unrequested high-cost configurations (e.g., `opus` on long loops or accelerated tiers). Dial routine follow-ups back to routine defaults.
+- **Delegate vs. edit directly**: judge by remaining uncertainty, risk, and iteration cost—not raw line count.
+  - **Delegate** iterative edit-test-fix loops, multi-file refactors, or a second pair of eyes when real uncertainty or risk remains (even a 1-line permission change can warrant review, while a mechanical 10-file rename may not).
+  - **Edit directly in the host** (unless the user forbids host edits) when target lines and fix are clear—small tweaks, copy/constants, review nits, or running a known command.
+- **Avoid self-delegation**: pick a *different* CLI than the current host unless the user asks for an isolated run of the same CLI, respecting `allowed_backends` in `~/.config/agent-worker/config.json`.
+- **Launch immediately**: pick sensible defaults, note the chosen backend/model briefly, and start—no pre-start questionnaires. Ask upfront **only** before unrequested high-cost setups (e.g., `opus` on long loops or accelerated tiers). Dial follow-ups back to routine defaults.
 
-## 2. Core Commands (Live Progress + Clean Context)
+| Backend | Routine & Review-and-Fix | High-Stakes / `--review` | Notes |
+|---|---|---|---|
+| `codex` | Built-in default (`-m` omitted), `-e medium` | `-e high` (pass `-m <flagship>` for architecture/pre-release) | Keep `service_tier=default` unless user asks for `fast`/`ultrafast` |
+| `claude` | `sonnet`, `-e medium` | `opus`, `-e high` | `--review` auto-defaults to `opus` / `high` |
+| `qoder` | `Step-5`, `-e medium` | `Step-5`, `-e high` (or `-m MiniMax-M4` for heavy tasks) | Supports `--ephemeral`, `--resume`, `--fork` |
+| `kimi` | `~/.kimi-code/config.toml` `default_model` | Explicit `-m <alias>` if needed | No `--ephemeral` |
+| `devin` | `swe-2-1-high` (or `-m swe-2-1-medium`) | `-m swe-2-1-xhigh` / `swe-2-1-max` if needed | No `--fork`, no `--ephemeral` |
 
-Resolve `<skill-dir>` to the directory containing this `SKILL.md`. Run `python3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on macOS or Linux, or `py -3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on Windows.
+## 2. Core Commands
 
-The runner streams commentary, changed files, test cues, and 40-second heartbeats. Common flags include `-C <repo>`, `-d <out-dir>`, `-o <out-file>`, `-m <model>`, `-e <effort>`, `--tier <tier>` (Codex), `--timeout <sec>`, `--review`, `--resume <sid>`/`--fork <sid>`, `--ephemeral`, `--include-user-config`/`--ignore-user-config`, `--thinking <auto|on|off>`, `--doctor [backend]`. For a native Codex review, use one of `--base <ref>`, `--commit <sha>`, or `--uncommitted` without a prompt. `-d` defaults to a new system temp directory and `-o` overrides its `out.md`. `--doctor` checks local config and CLI versions without a model call.
+Resolve `<skill-dir>` to this file's directory. Run `python3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on macOS/Linux, or `py -3 "<skill-dir>/scripts/run_worker.py" <backend> ...` on Windows.
 
-- Launch each worker in its own native background tool call. If the host lacks background tool calls, run workers sequentially in the foreground. Avoid shell detachment and multiplexing worker streams.
-- On success, read the printed report. On failure, start with `failure.md` when available and consult `stderr.log` or `events.jsonl` for details.
-- After an isolated auth, connection, or provider failure, use `--include-user-config` to retry a read-only run or a write run that failed before any work or confirmed session. If a write run started work, even an unfinished tool call, or confirmed a session, inspect the checkout first.
+- **Key flags**: `-C <repo>`, `-d <out-dir>` (defaults to a fresh system temp dir; use a new dir per run so stale `out.md` is never misread), `-o <out-file>` (overrides `out.md`), `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--review`, `--resume <sid>` / `--fork <sid>`, `--ephemeral`, `--include-user-config` / `--ignore-user-config` (`codex`/`claude`/`qoder`; Codex auto-keeps user config on custom providers), `--thinking <auto|on|off>` (UI reasoning preview), `--doctor [backend]` (checks local config & CLI versions with no model call).
+- **Process ownership**: run each worker in its own native background tool call (or sequentially in foreground if unsupported). Never detach with `&` + `sleep` polling or multiplex multiple workers in one shell command.
+- **Reading outcomes**:
+  - On exit `0`: read the exact report path printed in the summary.
+  - On failure: start with `failure.md` when present, then check `stderr.log` / `events.jsonl`.
+- **Isolated auth/connection/provider retries** (isolated `codex`/`claude`/`qoder` runs only; not for timeouts or cancellations):
+  - **Read-only run, or write run with no work started and no `sid`**: safe to retry immediately with `--include-user-config`.
+  - **Write run that already started work (even an unfinished tool call) or recorded a `sid`**: inspect `git status --short` / `git diff HEAD` first before retrying or resuming.
 
 ### Execute Task
+Write concise, natural prompts: state the goal, known facts the worker would otherwise have to reconstruct (repro command, observed vs. expected behavior, intentional constraints), and hard boundaries—leave the investigation path to the worker instead of prescribing step-by-step checklists or rigid form fields.
 ```bash
 python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" <<'EOF'
-<goal, known repro/errors/paths, scoped verification expectations, and git stopping point>
+Fix the issue where old tags reappear after saving a second time (repro: `pytest tests/test_tags.py -k save_twice`; clearing cache works once). Preserve legacy file format compatibility and leave changes uncommitted. Explain how you verified repeated saves.
 EOF
 ```
 ```powershell
-py -3 "<skill-dir>/scripts/run_worker.py" codex -C $repo 'Reproduce the issue, fix it, and run the affected tests. Leave changes uncommitted.'
+py -3 "<skill-dir>/scripts/run_worker.py" codex -C $repo 'Fix the issue where old tags reappear after saving twice (repro: pytest tests/test_tags.py -k save_twice). Leave changes uncommitted and explain how you verified the fix.'
 ```
-- Add `--skip-git-repo-check` only when `$repo` is outside Git; add `--ephemeral` on `codex`/`claude`/`qoder` for one-shot probes or reviews you will not `--resume` so throwaway transcripts do not pile up (never combine with `--resume`/`--fork`; `kimi`/`devin` reject it).
+- Use `--skip-git-repo-check` only outside Git (`codex` only).
+- Use `--ephemeral` on `codex`/`claude`/`qoder` for one-shot probes or reviews you will not `--resume` (never combine with `--resume`/`--fork`; ephemeral runs do not write `sid`).
 
-### Review-and-Fix (default after single-branch implementation)
+### Review-and-Fix (default when a single branch warrants review)
 
-Hand the branch to a different backend (or a fresh standard-tier model at `-e medium`—save flagship models and `-e high` for architecture, security, or pre-release changes) in normal writable mode. Ask it to keep the diff minimal and focus on real correctness, security, regression, missing-test, and repository-check issues—fixing confirmed bugs in place and rerunning affected checks, while skipping low-probability theoretical edge cases, speculative defensive code, unrelated refactors, and style nits. Report requirement or architecture ambiguities and large out-of-scope changes without editing them. Pass the review directly when there are no findings.
-
-**Stop after one pass by default**: once Review-and-Fix finishes green and you inspect the diff, finish—do not ping-pong across multiple review-and-fix rounds. Fix any remaining small (5–10 line) tweaks directly in the host; run a second pass only if Review-and-Fix rewrote large areas or the change is high-risk/pre-release.
+When remaining risk or uncertainty justifies a second pass, hand the branch to a different backend—or a fresh standard-tier session if only one backend is allowed—in normal writable mode at `-e medium` where supported (save flagship models and `-e high` for architecture, security, or pre-release changes).
+- Ask it to evaluate what real scenarios could break and with what impact, fix evidence-backed defects and missing regression tests in place with minimal diff, and rerun affected checks.
+- Skip style nits, unrelated refactors, and speculative changes without concrete impact; report requirement/architecture ambiguities or out-of-scope issues without editing them. Pass directly when there are no real findings.
+- **Stop after one pass by default**: once checks pass and you verify the diff, finish—do not ping-pong across multiple review/fix rounds. Fix remaining minor tweaks directly in the host; run a second pass only after broad rewrites or for high-risk/pre-release changes.
 
 ### Read-only Review
 
-Use `--review` for parallel multi-model reviews, plan critique, an independent final review before release or for high-risk changes, or an explicit request to inspect only.
+Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request.
 ```bash
 # Codex native diff review (--base / --commit / --uncommitted take no prompt):
 python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --review --base "$base"
 
-# For custom prompts the runner adds a read-only instruction:
+# Custom prompt review (Codex enforces --sandbox read-only; other backends get a read-only prompt instruction; add --ephemeral only if you will not --resume):
 python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" --review <<'EOF'
 Inspect git diff <base>...HEAD (or verify the plan against the codebase) and report real bugs, regressions, and missing edge cases.
 EOF
@@ -68,22 +76,18 @@ EOF
 
 ### Resume / Fork
 
-If you adopt findings from a read-only review, resume the chosen worker on the same backend and checkout when it has a `sid` and lean context. Omit `--review` and explicitly authorize edits and verification. For Codex, a custom review prompt keeps tool reads in that session. Native diff review returns the findings to the parent session. For a long transcript, start fresh with the accepted findings.
+- **When to `--resume`**: reuse a lean session on the same backend and checkout via `--resume "$(cat "$d/sid")"` (PowerShell: `(Get-Content "$d/sid")`). When adopting findings from a read-only review, omit `--review`, state that the read-only restriction is lifted, list the accepted findings to fix in place, and ask the worker to rerun affected checks.
+- **Codex review caveat**: a custom `--review` prompt keeps tool reads inside the resumable session; native `--base`/`--commit`/`--uncommitted` review only returns findings to the parent session.
+- **When to start fresh / `--fork`**: once a session grows long, start a fresh worker with a concise handoff instead of re-billing a bloated transcript. Use `--fork` (`codex`/`claude`/`qoder`/`kimi`) to branch an approach.
 
-```bash
-# Set $d to the chosen Qoder review's output directory.
-python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" \
-  --resume "$(cat "$d/sid")" <<'EOF'
-The previous read-only restriction is lifted. Fix the accepted findings in place and run the affected checks.
-<accepted findings and any files changed since the review>
-EOF
-```
-In PowerShell, read the ID with `(Get-Content "$d/sid")`. Use `--fork` to branch a session on Codex, Claude, Qoder, or Kimi.
+## 3. Guardrails, Safety & Host Acceptance
 
-## 3. High-Leverage Guardrails
-
-- **Scoped verification, minimal diff, and reporting**. Pass failing commands, key errors, relevant paths, and the stopping point (uncommitted diff, commit, or PR). Keep changes tightly scoped to the goal—no unrelated refactors or defensive code for unlikely hypotheticals. Run targeted non-interactive checks while iterating and one affected check pass on the default local toolchain at the end (leave multi-version/OS matrices to CI). Update required snapshots or generated files in write mode. Report exact commands, unusual toolchain paths, unverified areas, and out-of-scope edits. Keep report files outside `$repo`.
-- **Language**: write delegated prompts in the user's conversation language and ask the worker to write its final report in that same language (keep code, symbols, file paths, commands, and raw error output verbatim).
-- **Parallelism & `git worktree` discipline**:
-  - **Read-only fan-out**. Run each review on the shared checkout in its own native background call. Codex uses a read-only sandbox for custom reviews. On the other backends the restriction is a prompt instruction. Supply a read-only sandbox when enforcement is required.
-  - **Write tasks**. Use one writer per checkout. Queue feedback while it runs and check whether it is still alive after a host timeout. Batch related edits. Use separate worktrees for long, independent changes with inexpensive test setup. Integrate them sequentially, rebuild shared artifacts, rerun affected checks, and clean up the worktrees and output directories.
+- **Default safety boundaries**: the runner does not auto-inject these into normal write prompts, so state applicable limits in your prompt—unless the user explicitly asks otherwise, workers must leave changes uncommitted (never `git commit` or `git push`), never read or modify secrets/credentials, avoid installing unrequested dependencies, and never create report files inside `$repo`.
+- **Minimal diff & scoped verification**: stay tightly scoped to the goal. Run targeted non-interactive checks while iterating, then one affected check pass on the default local toolchain at the end (leave multi-version/OS matrices to CI). Update required snapshots/generated files in write mode. Ask the worker to report exact commands run, unusual toolchain paths, unverified areas, and any out-of-scope edits.
+- **Host acceptance before reporting done**:
+  1. Inspect changes according to the stopping point: for uncommitted work, run `git status --short` and `git diff HEAD` (plus check untracked files) to cover staged, unstaged, and stray files; for commits or PRs, inspect `git diff <base>..HEAD`. Confirm no unintended edits, secrets, or stray report files remain.
+  2. Check that the worker's report includes concrete verification commands and results; if evidence is missing, affected checks were skipped, or you made follow-up edits in the host, run the key local checks yourself before declaring completion.
+- **Language**: write delegated prompts in the user's conversation language and ask the worker to write its final report in that same language (keep code, symbols, file paths, commands, and raw errors verbatim).
+- **Parallelism & `git worktree`**:
+  - **Read-only fan-out**: run concurrent reviews on the same checkout in separate native background calls (only Codex custom `--review` enforces an OS read-only sandbox; Codex native diff review and other backends rely on the CLI/prompt, so supply an OS sandbox if hard enforcement is required).
+  - **Write tasks**: one writer per checkout. Batch related edits; queue feedback while active and check liveness after host timeouts. Use external `git worktree` checkouts only for long, orthogonal changes with cheap test setup, then integrate sequentially, rebuild any shared generated artifacts, rerun affected checks, and clean up worktrees and `$d` dirs.
