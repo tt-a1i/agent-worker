@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified worker runner: stream clean progress for codex/claude/qoder/kimi/devin and save reports to out.md."""
+"""Unified worker runner: stream clean progress for codex/claude/qoder/kimi/devin/minimax and save reports to out.md."""
 from __future__ import annotations
 
 import argparse
@@ -72,9 +72,9 @@ TIMELINE_RAIL = "      │"
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:@+-]+| +|[^A-Za-z0-9_./:@+-]")
 WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
-BACKENDS = ("codex", "claude", "qoder", "kimi", "devin")
-TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin"}
-BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin"}
+BACKENDS = ("codex", "claude", "qoder", "kimi", "devin", "minimax")
+TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin", "minimax": "MiniMax"}
+BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin", "minimax": "mcode"}
 NESTED_HOST_ENV = {
     "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
     "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
@@ -89,6 +89,7 @@ FALLBACK_BINS = {
         "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin",
         "~/.local/bin/devin",
     ],
+    "minimax": ["~/.npm-global/bin/mcode", "~/.local/bin/mcode", "~/.minimax/bin/mcode"],
 }
 if WINDOWS:
     for backend, candidates in FALLBACK_BINS.items():
@@ -102,6 +103,9 @@ if WINDOWS:
     FALLBACK_BINS["kimi"].insert(0, r"%USERPROFILE%\.kimi-code\bin\kimi.exe")
     FALLBACK_BINS["devin"][:0] = [
         rf"%LOCALAPPDATA%\devin\cli\bin\devin.{ext}" for ext in ("exe", "cmd")
+    ]
+    FALLBACK_BINS["minimax"][:0] = [
+        rf"%USERPROFILE%\.minimax\bin\mcode.{ext}" for ext in ("exe", "cmd")
     ]
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "WriteFile")
@@ -781,6 +785,8 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
         return args.model or "Step-5", args.effort or ("high" if is_review else "medium")
     if backend == "devin":
         return args.model or "swe-2-1-high", ""
+    if backend == "minimax":
+        return args.model or "", args.effort or ("high" if is_review else "medium")
     return args.model or "", ""
 
 
@@ -1760,6 +1766,239 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     return rc, st["steps"], ""
 
 
+MINIMAX_EDIT_TOOLS = frozenset({
+    "edit", "write", "multi_edit", "multiedit", "notebook_edit",
+    "str_replace", "strreplacefile", "write_file", "writefile", "create_file", "patch", "apply_patch",
+})
+MINIMAX_BASH_TOOLS = frozenset({"bash", "shell", "exec", "command"})
+MINIMAX_TASK_TOOLS = frozenset({"task", "agent", "subagent", "dispatch"})
+
+
+def _minimax_exit_code(tc: dict):
+    output = tc.get("output")
+    if not isinstance(output, dict):
+        return None
+    details = output.get("details")
+    if not isinstance(details, dict):
+        return None
+    for key in ("execution", "processOutput"):
+        block = details.get(key)
+        if isinstance(block, dict) and isinstance(block.get("exitCode"), int):
+            return block["exitCode"]
+    return None
+
+
+def _minimax_error_text(err) -> str:
+    if isinstance(err, dict):
+        return str(err.get("message") or err.get("code") or json.dumps(err, ensure_ascii=False))
+    return str(err or "unknown error")
+
+
+def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
+    a = ctx.a
+    bin_path = resolve_bin("minimax", cwd=ctx.repo)
+    stage = ctx.out_dir / f".out.stage.{os.getpid()}.md"
+    stage.unlink(missing_ok=True)
+    instructions = worker_instructions(ctx)
+    use_prompt_file = WINDOWS and _is_batch(bin_path)
+
+    cmd = [
+        bin_path, "exec",
+        "--cwd", ctx.repo,
+        "--prompt-mode", "coding",
+        "--permission", "full",
+        "--output-format", "stream-json",
+        "--effort", ctx.effort,
+        "-o", str(stage),
+        "--input", "-",
+    ]
+    if ctx.model:
+        cmd.extend(["--model", ctx.model])
+    if a.resume is not None:
+        cmd.extend(["--session", a.resume])
+        ctx.record_session(a.resume)
+
+    st = {
+        "sid": a.resume or "", "steps": 0, "last_agent_text": "", "final_output": "",
+        "pending_note": "", "msg_chunks": {}, "counted_tools": set(),
+        "announced_tools": set(), "active_tests": set(), "last_files_sig": "",
+        "last_test_announce": -1e9, "is_error": False,
+    }
+
+    def flush_pending_note() -> None:
+        if st["pending_note"]:
+            cleaned = clean_progress_text(st["pending_note"])
+            st["pending_note"] = ""
+            if cleaned:
+                ui.note(cleaned)
+                st["last_files_sig"] = ""
+
+    def handle_event(ev: dict) -> None:
+        etype = ev.get("type", "")
+        ev_sid = ev.get("sessionId")
+        if ev_sid and str(ev_sid) != st["sid"]:
+            st["sid"] = str(ev_sid)
+            ctx.record_session(st["sid"])
+
+        if etype in ("exec.started", "session.started", "session.resumed", "turn.started"):
+            ctx.record_status(etype)
+            return
+
+        if etype in ("item.started", "item.updated", "item.completed"):
+            ctx.work_started = True
+            item = ev.get("item") or {}
+            if not isinstance(item, dict):
+                return
+            itype = item.get("type", "")
+            iid = str(item.get("id") or "")
+
+            if itype == "agent_message":
+                delta = item.get("contentDelta")
+                if isinstance(delta, str) and delta:
+                    chunks = st["msg_chunks"].setdefault(iid, [])
+                    chunks.append(delta)
+                if etype == "item.completed":
+                    buffered = "".join(st["msg_chunks"].pop(iid, []))
+                    txt = item.get("content") or item.get("text") or buffered
+                    if isinstance(txt, str) and txt.strip():
+                        ctx.record_output(txt)
+                        flush_pending_note()
+                        st["last_agent_text"] = txt
+                        st["pending_note"] = txt
+                return
+
+            if itype in ("reasoning", "thinking"):
+                if etype == "item.completed" and not st["pending_note"]:
+                    rtxt = item.get("content") or item.get("text") or item.get("thinking") or ""
+                    if isinstance(rtxt, str) and rtxt.strip():
+                        ui.thought(rtxt)
+                return
+
+            if itype == "tool_call":
+                tc = item.get("toolCall") if isinstance(item.get("toolCall"), dict) else item
+                tid = str(tc.get("id") or iid)
+                tname = str(tc.get("name") or "").lower()
+                tinp = tc.get("input") if isinstance(tc.get("input"), dict) else {}
+                ready = etype == "item.completed" or bool(tinp) or tc.get("status") in (1, 2, 3)
+                if ready:
+                    flush_pending_note()
+                if tid and ready and tid not in st["counted_tools"]:
+                    st["counted_tools"].add(tid)
+                    st["steps"] += 1
+
+                if tid and tid not in st["announced_tools"] and tinp:
+                    if tname in MINIMAX_EDIT_TOOLS:
+                        fp = tinp.get("file_path") or tinp.get("path") or ""
+                        if fp:
+                            st["announced_tools"].add(tid)
+                            rp = short_path(str(fp), ctx.repo)
+                            if rp != st["last_files_sig"]:
+                                ui.sub("✏️", rp)
+                                st["last_files_sig"] = rp
+                    elif tname in MINIMAX_BASH_TOOLS:
+                        cstr = tinp.get("command", "")
+                        if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
+                            st["announced_tools"].add(tid)
+                            st["active_tests"].add(tid)
+                            if (time.monotonic() - st["last_test_announce"]) >= 15.0:
+                                ui.sub("🧪", "运行测试/检查中…")
+                                st["last_test_announce"] = time.monotonic()
+                    elif tname in MINIMAX_TASK_TOOLS:
+                        st["announced_tools"].add(tid)
+                        desc = tinp.get("description") or tinp.get("agent") or tinp.get("subagent_type") or "subagent"
+                        ui.sub("🤝", f"子代理: {desc}")
+
+                if tid in st["active_tests"] and (etype == "item.completed" or tc.get("status") in (2, 3)):
+                    st["active_tests"].discard(tid)
+                    rc_cmd = _minimax_exit_code(tc)
+                    if rc_cmd not in (0, None):
+                        ui.sub("⚠️", f"测试未通过 (exit={rc_cmd})，继续修复…")
+                        st["last_test_announce"] = -1e9
+            return
+
+        if etype == "turn.completed":
+            st["pending_note"] = ""
+            st["is_error"] = False
+            ctx.record_status(etype)
+            return
+
+        if etype in ("turn.failed", "error"):
+            st["is_error"] = True
+            detail = _minimax_error_text(ev.get("error") or ev.get("message") or ev)
+            ctx.record_status(f"{etype}: {detail}", error=True)
+            ui.status("⚠️", f"错误: {detail[:160]}")
+            return
+
+        if etype == "exec.completed":
+            st["pending_note"] = ""
+            res = ev.get("result") or {}
+            if not isinstance(res, dict):
+                return
+            res_sid = res.get("sessionId")
+            if res_sid and str(res_sid) != st["sid"]:
+                st["sid"] = str(res_sid)
+                ctx.record_session(st["sid"])
+            out = res.get("output")
+            if isinstance(out, str) and out.strip():
+                st["final_output"] = out
+                ctx.record_output(out)
+            status = str(res.get("status") or "")
+            if status and status != "succeeded":
+                st["is_error"] = True
+                detail = _minimax_error_text(res.get("error") or status)
+                ctx.record_status(f"exec.completed ({status}): {detail}", error=True)
+                ui.status("⚠️", f"MiniMax 错误 ({status}): {detail[:160]}")
+            else:
+                ctx.record_status("exec.completed")
+
+    try:
+        with (private_prompt(ctx, instructions, ".txt") if use_prompt_file else contextlib.nullcontext()) as sys_file:
+            if sys_file:
+                cmd.extend(["--append-system-prompt-file", str(sys_file)])
+            else:
+                cmd.extend(["--append-system-prompt", instructions])
+            with ctx.events_file.open("w", encoding="utf-8") as ev_out:
+                rc = execute(
+                    ctx,
+                    cmd,
+                    cwd=ctx.repo,
+                    feed_bytes=ctx.prompt.encode("utf-8"),
+                    sink=jsonl_sink(ev_out, handle_event),
+                    heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
+                )
+        for chunks in st["msg_chunks"].values():
+            partial = "".join(chunks)
+            if partial.strip():
+                ctx.record_output(partial)
+        if rc == 0 and st["is_error"]:
+            rc = 1
+        if stage.exists() and stage.stat().st_size > 0:
+            report_path = stage
+            try:
+                try:
+                    stage.replace(ctx.out_file)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    shutil.copy2(stage, ctx.out_file)
+                report_path = ctx.out_file
+            except OSError as exc:
+                log_error(ctx, f"❌ 无法写入报告 {ctx.out_file}: {exc}")
+                rc = rc or 2
+            if rc or ctx.timed_out or ctx.canceled:
+                try:
+                    ctx.record_output(report_path.read_text(encoding="utf-8", errors="replace"))
+                except OSError as exc:
+                    log_error(ctx, f"无法读取 MiniMax 报告摘录 {report_path}: {exc}")
+        elif st["final_output"] or st["last_agent_text"]:
+            rc = write_report(ctx, st["final_output"] or st["last_agent_text"], rc, ui)
+        elif rc == 0:
+            rc = write_report(ctx, "", rc, ui)
+    finally:
+        stage.unlink(missing_ok=True)
+    return rc, st["steps"], ""
+
+
 def _resolve_devin_sid(conn: sqlite3.Connection, sid: str) -> str:
     row = conn.execute("SELECT id FROM sessions WHERE id = ?", (sid,)).fetchone()
     if row:
@@ -2138,7 +2377,7 @@ def positive_seconds(raw: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Run a local coding CLI (codex/claude/qoder/kimi/devin) with live progress and isolated logs."
+        description="Run a local coding CLI (codex/claude/qoder/kimi/devin/minimax) with live progress and isolated logs."
     )
     ap.add_argument("backend", nargs="?", choices=BACKENDS, help="Worker backend to run or diagnose")
     ap.add_argument("--doctor", action="store_true", help="Check configuration and CLI versions without running a task")
@@ -2166,7 +2405,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ephemeral", "--no-session-persistence", dest="ephemeral", action="store_true",
                     help="Do not persist the session (codex/claude/qoder only; never with --resume/--fork)")
     ap.add_argument("--thinking", choices=("auto", "on", "off"), default="auto",
-                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin): auto (after 12s without 💬), on, or off")
+                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin/minimax): auto (after 12s without 💬), on, or off")
     ap.add_argument("--heartbeat", type=int, default=40, help="Seconds of silence before printing a heartbeat")
     ap.add_argument("prompt", nargs="?", default="", help="Prompt text (reads UTF-8 stdin if omitted)")
     return ap
@@ -2560,7 +2799,7 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
         nested_keys = nested_host_env_keys(backend)
         if nested_keys:
             print(f"  嵌套宿主变量: 已检测到 {', '.join(nested_keys)}（启动时将自动清理）")
-        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin") else None
+        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax") else None
         try:
             path = resolve_bin(backend, cwd=cwd)
         except _BackendNotFound:
@@ -2703,11 +2942,11 @@ def main() -> int:
         ap.error("--base/--commit/--uncommitted are only supported by the codex backend; pass a read-only git diff prompt via stdin instead")
     if (args.resume is not None or args.fork is not None) and fixed_review_target:
         ap.error("--resume/--fork cannot be combined with --base/--commit/--uncommitted (review mode)")
-    if args.backend == "devin" and args.fork is not None:
-        ap.error("devin backend does not support --fork; use --resume or a fresh run")
+    if args.backend in ("devin", "minimax") and args.fork is not None:
+        ap.error(f"{args.backend} backend does not support --fork; use --resume or a fresh run")
     if args.backend != "codex" and args.tier != "default":
         ap.error("--tier is only supported by the codex backend")
-    if args.ephemeral and args.backend in ("kimi", "devin"):
+    if args.ephemeral and args.backend in ("kimi", "devin", "minimax"):
         ap.error(f"{args.backend} backend does not support --ephemeral")
     if args.ephemeral and (args.resume is not None or args.fork is not None):
         ap.error("--ephemeral cannot be combined with --resume or --fork")
@@ -2763,7 +3002,7 @@ def main() -> int:
         mode_label = "review" if is_review else "exec"
 
     meta_parts = []
-    if ctx.backend in ("codex", "claude", "qoder"):
+    if ctx.backend in ("codex", "claude", "qoder", "minimax"):
         meta_parts.append(ctx.effort)
     if ctx.backend == "codex" and args.tier != "default":
         meta_parts.append(args.tier)
@@ -2789,6 +3028,8 @@ def main() -> int:
             rc, steps, cost = run_claude_like(ctx, ui)
         elif ctx.backend == "kimi":
             rc, steps, cost = run_kimi(ctx, ui)
+        elif ctx.backend == "minimax":
+            rc, steps, cost = run_minimax(ctx, ui)
         else:
             rc, steps, cost = run_devin(ctx, ui)
     except _BackendNotFound as exc:

@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, and `devin` CLIs as disciplined background workers and cross-model reviewers.**
+**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, and `minimax` CLIs as disciplined background workers and cross-model reviewers.**
 
 *One unified runner · Glanceable live progress · Zero context bloat · Clean process-group teardown · Zero dependencies*
 
@@ -59,10 +59,10 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 
 ## Features
 
-- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all five backends.
+- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all six backends.
 - **Live progress**: raw streaming events are translated into `💬` commentary, `✏️` file edits, `🧪` test cues, `🤝` subagents, and 40-second heartbeats instead of noisy raw logs.
 - **Clean context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
-- **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin does not support fork; Kimi resolves the forked session ID automatically).
+- **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin and MiniMax do not support fork; Kimi resolves the forked session ID automatically).
 - **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
 - **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
 - **UTF-8 streaming** preserves multibyte characters across pipe reads and flushes an unterminated final line. Terminal output uses UTF-8 on Windows.
@@ -78,6 +78,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
   - `qodercli` (Qoder)
   - `kimi` (Kimi Code)
   - `devin` (the CLI bundled with the Devin desktop app)
+  - `mcode` (MiniMax Code CLI)
 - The runner searches `PATH` and common install locations, including npm batch shims on Windows. You can also set a backend-specific environment variable to point to the executable.
 
 ## Quick start
@@ -107,6 +108,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | `qoder` | `Step-5` (`-e medium`) | `Step-5` (`-e high`; pass `-m MiniMax-M4` for heavy/high-stakes tasks) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
+| `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`) |
 
 Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the user explicitly asks for it.
 
@@ -119,8 +121,9 @@ Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the use
 | `qoder` | ✅ (same) | ✅ | ✅ project/local settings (MCP disabled) | ❌ |
 | `kimi` | ❌ | ✅ resolves the new session ID | ❌ user config retained | ❌ |
 | `devin` | ❌ | ❌ | ❌ user config retained | ❌ |
+| `minimax` | ❌ | ❌ | ❌ user config retained | ❌ |
 
-`--ephemeral` is available on backends that can disable session persistence and is mutually exclusive with `--resume` and `--fork`. Kimi and Devin reject it at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
+`--ephemeral` is available on backends that can disable session persistence and is mutually exclusive with `--resume` and `--fork`. Kimi, Devin, and MiniMax reject it at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
 
 Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to keep project and local settings while disabling unconfigured MCP servers.
 
@@ -201,7 +204,7 @@ Version probes and tasks use the same child environment rules. The runner remove
 | `AGENT_WORKER_<BACKEND>_BIN` | Override the backend executable path, e.g. `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | Override the Devin session database path (default `~/.local/share/devin/cli/sessions.db`) |
 
-For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi and Devin always keep user configuration.
+For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi, Devin, and MiniMax always keep user configuration.
 
 When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). The `[profiles.<name>]` table selected by top-level `profile` can override the top-level `model_provider` and `openai_base_url`. The runner keeps user configuration and adds a timeline notice if the effective provider differs from `openai`, `openai_base_url` is nonempty, or `[model_providers.openai]` overrides settings such as `base_url` or `env_key`. The runner still explicitly sets reasoning effort, service tier, and a concise reasoning summary.
 

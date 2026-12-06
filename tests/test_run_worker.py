@@ -320,7 +320,7 @@ class WorkerTests(unittest.TestCase):
         write_boundary_en = "do not run git commit or git push"
         progress_hint_zh = "工具调用之间的过渡进度说明"
         write_boundary_zh = "不要执行 git commit 或 git push"
-        for backend in ("codex", "claude", "qoder", "kimi", "devin"):
+        for backend in ("codex", "claude", "qoder", "kimi", "devin", "minimax"):
             with self.subTest(backend=backend):
                 prompt_file = self.path("received-prompt")
                 argv_file = self.path("received-argv")
@@ -358,6 +358,9 @@ class WorkerTests(unittest.TestCase):
                         print(json.dumps({{"type": "thread.started", "thread_id": sid}}))
                     elif backend == "kimi":
                         print(json.dumps({{"type": "session.resume_hint", "role": "meta", "session_id": sid}}))
+                    elif backend == "minimax":
+                        print(json.dumps({{"type": "session.started", "sessionId": sid}}))
+                        print(json.dumps({{"type": "exec.completed", "sessionId": sid, "result": {{"status": "succeeded", "sessionId": sid, "output": "ok"}}}}))
                     else:
                         print(json.dumps({{"type": "result", "session_id": sid, "result": "ok"}}))
                 """)
@@ -375,7 +378,7 @@ class WorkerTests(unittest.TestCase):
                     self.assertIn(text, prompt)
                 self.assertNotIn(write_boundary_en, prompt + " ".join(argv))
                 self.assertNotIn(write_boundary_zh, prompt + " ".join(argv))
-                if backend in ("claude", "qoder"):
+                if backend in ("claude", "qoder", "minimax"):
                     self.assertNotIn(progress_hint_en, prompt)
                     self.assertEqual(sum(arg.count(progress_hint_en) for arg in argv), 1)
                 if backend == "kimi":
@@ -397,14 +400,14 @@ class WorkerTests(unittest.TestCase):
                     self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
                     self.assertEqual(argv[-2:], [sid, "-"])
                 else:
-                    flag = "-S" if backend == "kimi" else "-r"
+                    flag = "-S" if backend == "kimi" else ("--session" if backend == "minimax" else "-r")
                     self.assertEqual(argv[argv.index(flag) + 1], sid)
-                if backend in ("claude", "qoder"):
+                if backend in ("claude", "qoder", "minimax"):
                     self.assertNotIn(progress_hint_zh, prompt)
                     self.assertEqual(sum(arg.count(progress_hint_zh) for arg in argv), 1)
 
     def test_initial_write_and_review_match_prompt_language(self):
-        for backend in ("codex", "qoder", "kimi"):
+        for backend in ("codex", "qoder", "kimi", "minimax"):
             argv_file = self.dir / f"init-argv-{backend}.json"
             prompt_file = self.dir / f"init-prompt-{backend}.txt"
             mock = self.write_mock(backend, f"""
@@ -424,6 +427,8 @@ class WorkerTests(unittest.TestCase):
                     print(json.dumps({{"type": "thread.started", "thread_id": "t1"}}))
                 elif backend == "kimi":
                     print(json.dumps({{"type": "session.resume_hint", "role": "meta", "session_id": "k1"}}))
+                elif backend == "minimax":
+                    print(json.dumps({{"type": "exec.completed", "sessionId": "m1", "result": {{"status": "succeeded", "sessionId": "m1", "output": "ok"}}}}))
                 else:
                     print(json.dumps({{"type": "result", "session_id": "q1", "result": "ok"}}))
             """)
@@ -488,7 +493,7 @@ class WorkerTests(unittest.TestCase):
         outdir = self.path("doctor-output")
         argv_file = self.path("doctor-argv")
         env = self.env_for("codex", mock, {"AGENT_WORKER_CONFIG": str(config), "MOCK_ARGV": str(argv_file)})
-        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN"):
+        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN", "MINIMAX"):
             env[f"AGENT_WORKER_{backend}_BIN"] = str(self.dir / f"absent-{backend}")
         for flags in ([], ["codex"], ["claude"]):
             with self.subTest(flags=flags):
@@ -1043,6 +1048,94 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(self.read(outdir, "exit").strip(), "1")
         self.assertIn("❌ 失败 (exit 1)", proc.stdout)
+
+    # ------------------------------------------------------------------ minimax
+
+    def test_minimax_exec_stream_progress_stage_report_and_options(self):
+        argv_file = self.path("minimax-argv.json")
+        prompt_file = self.path("minimax-prompt.txt")
+        mock = self.write_mock("minimax", """
+            argv = sys.argv[1:]
+            prompt = sys.stdin.buffer.read().decode("utf-8")
+            with open(os.environ["MOCK_PROMPT_COPY"], "w", encoding="utf-8") as fh:
+                fh.write(prompt)
+            out_path = argv[argv.index("-o") + 1]
+            sid = "mvs_test_123"
+            events = [
+                {"type": "exec.started", "sessionId": sid},
+                {"type": "session.started", "sessionId": sid},
+                {"type": "item.completed", "sessionId": sid, "item": {"id": "m1", "type": "agent_message", "content": "先检查测试并修改目标文件。"}},
+                {"type": "item.started", "sessionId": sid, "item": {"id": "t_run", "type": "tool_call", "toolCall": {"id": "t_run", "name": "run_code", "status": 4}}},
+                {"type": "item.updated", "sessionId": sid, "item": {"id": "t_run", "type": "tool_call", "toolCall": {"id": "t_run", "name": "run_code", "status": 1, "input": {"code": "await tools.bash(...)"}}}},
+                {"type": "item.started", "sessionId": sid, "item": {"id": "t_bash", "type": "tool_call", "toolCall": {"id": "t_bash", "parentToolCallId": "t_run", "name": "bash", "status": 1, "input": {"command": "pytest tests/test_demo.py"}}}},
+                {"type": "item.completed", "sessionId": sid, "item": {"id": "t_bash", "type": "tool_call", "toolCall": {"id": "t_bash", "parentToolCallId": "t_run", "name": "bash", "status": 2, "input": {"command": "pytest tests/test_demo.py"}, "output": {"details": {"execution": {"exitCode": 1}}}}}},
+                {"type": "item.started", "sessionId": sid, "item": {"id": "t_edit", "type": "tool_call", "toolCall": {"id": "t_edit", "name": "edit", "status": 1, "input": {"file_path": os.path.join(os.getcwd(), "src/app.py")}}}},
+                {"type": "item.completed", "sessionId": sid, "item": {"id": "t_edit", "type": "tool_call", "toolCall": {"id": "t_edit", "name": "edit", "status": 2, "input": {"file_path": os.path.join(os.getcwd(), "src/app.py")}}}},
+                {"type": "item.completed", "sessionId": sid, "item": {"id": "t_sub", "type": "tool_call", "toolCall": {"id": "t_sub", "name": "subagent", "status": 2, "input": {"description": "check edge cases"}}}},
+                {"type": "item.completed", "sessionId": sid, "item": {"id": "m2", "type": "agent_message", "content": "Final stream report"}},
+                {"type": "turn.completed", "sessionId": sid},
+                {"type": "exec.completed", "sessionId": sid, "result": {"status": "succeeded", "sessionId": sid, "output": "Final stream report"}},
+            ]
+            for ev in events:
+                print(json.dumps(ev, ensure_ascii=False), flush=True)
+            with open(out_path, "w", encoding="utf-8") as fh:
+                fh.write("# Final Stage Report\\nAll fixed.")
+        """)
+        env = {"MOCK_ARGV": str(argv_file), "MOCK_PROMPT_COPY": str(prompt_file)}
+        proc, outdir = self.run_cli("minimax", mock, "-m", "minimax/MiniMax-M4", prompt="修复 demo 测试", env_extra=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
+        self.assertEqual(argv[0], "exec")
+        self.assertEqual(argv[argv.index("--prompt-mode") + 1], "coding")
+        self.assertEqual(argv[argv.index("--permission") + 1], "full")
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertEqual(argv[argv.index("--model") + 1], "minimax/MiniMax-M4")
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertEqual(argv[argv.index("--input") + 1], "-")
+        self.assertEqual(self.read(outdir, "sid").strip(), "mvs_test_123")
+        self.assertEqual(self.read(outdir, "out.md"), "# Final Stage Report\nAll fixed.")
+        self.assertIn("MiniMax · minimax/MiniMax-M4 (medium)", proc.stdout)
+        self.assertIn("💬 先检查测试并修改目标文件。", proc.stdout)
+        self.assertIn("🧪 运行测试/检查中...", proc.stdout)
+        self.assertIn("⚠️ 测试未通过 (exit=1)，继续修复...", proc.stdout)
+        self.assertIn("✏️ src/app.py", proc.stdout)
+        self.assertIn("🤝 子代理: check edge cases", proc.stdout)
+        self.assertIn("4 步", proc.stdout)
+        self.assertEqual(list(outdir.glob(".out.stage.*")), [])
+
+    def test_minimax_failure_status_and_partial_delta_excerpt_and_fallback_report(self):
+        # Fallback to exec.completed output when -o file is absent
+        mock_ok = self.write_mock("minimax", """
+            print(json.dumps({"type": "session.started", "sessionId": "mvs_fb"}))
+            print(json.dumps({"type": "exec.completed", "sessionId": "mvs_fb", "result": {"status": "succeeded", "sessionId": "mvs_fb", "output": "Fallback final text"}}))
+        """)
+        proc_ok, out_ok = self.run_cli("minimax", mock_ok, "--review", prompt="review this")
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertIn("(high · review)", proc_ok.stdout)
+        self.assertEqual(self.read(out_ok, "out.md"), "Fallback final text")
+
+        # Non-succeeded exec.completed fails even on exit 0 and records delta excerpt in failure.md
+        mock_fail = self.write_mock("minimax", """
+            print(json.dumps({"type": "session.started", "sessionId": "mvs_err"}))
+            print(json.dumps({"type": "item.started", "sessionId": "mvs_err", "item": {"id": "p1", "type": "agent_message", "contentDelta": "partial progress "}}))
+            print(json.dumps({"type": "item.updated", "sessionId": "mvs_err", "item": {"id": "p1", "type": "agent_message", "contentDelta": "before limit"}}))
+            print(json.dumps({"type": "exec.completed", "sessionId": "mvs_err", "result": {"status": "limit_exceeded", "sessionId": "mvs_err", "error": {"message": "max steps reached"}}}))
+        """)
+        proc_fail, out_fail = self.run_cli("minimax", mock_fail, prompt="fix bug")
+        self.assertEqual(proc_fail.returncode, 1)
+        failure = self.read(out_fail, "failure.md")
+        self.assertIn("limit_exceeded", failure)
+        self.assertIn("max steps reached", failure)
+        self.assertIn("partial progress before limit", failure)
+
+    def test_minimax_rejects_fork_and_ephemeral(self):
+        mock = self.write_mock("minimax", "")
+        fork_proc = self.run_argv("minimax", mock, ["--fork", "mvs_123", "hi"])
+        self.assertNotEqual(fork_proc.returncode, 0)
+        self.assertIn("does not support --fork", fork_proc.stderr)
+        eph_proc = self.run_argv("minimax", mock, ["--ephemeral", "hi"])
+        self.assertNotEqual(eph_proc.returncode, 0)
+        self.assertIn("does not support --ephemeral", eph_proc.stderr)
 
     # ------------------------------------------------------------------ devin
 
@@ -2706,6 +2799,46 @@ class RunnerUnitTests(unittest.TestCase):
         with contextlib.redirect_stdout(out_off):
             ui_off.thought("**Hidden**")
         self.assertEqual(out_off.getvalue(), "")
+
+
+    def test_minimax_windows_batch_uses_append_system_prompt_file(self):
+        worker = self.worker
+        captured = {}
+        with tempfile.TemporaryDirectory() as temp:
+            base = pathlib.Path(temp)
+            repo = base / "repo"
+            repo.mkdir()
+            out_dir = base / "out"
+            out_dir.mkdir()
+            prompt_dir = base / "win-prompt-tmp"
+            prompt_dir.mkdir()
+            args = worker.build_parser().parse_intermixed_args(["minimax", "-C", str(repo), "-d", str(out_dir), "fix bug"])
+            args.include_user_config = True
+            ctx = worker.Ctx(args, is_review=False, fixed_review_target=False)
+            ctx.prompt = "fix bug"
+            ctx.uses_cjk = False
+
+            def fake_execute(run_ctx, cmd, **kwargs):
+                captured["cmd"] = list(cmd)
+                if "--append-system-prompt-file" in cmd:
+                    p = pathlib.Path(cmd[cmd.index("--append-system-prompt-file") + 1])
+                    captured["sys_file_exists_during_run"] = p.exists()
+                    captured["sys_file_text"] = p.read_text(encoding="utf-8")
+                    captured["sys_file_path"] = p
+                return 0
+
+            with patch.object(worker, "WINDOWS", True), \
+                    patch.object(worker, "resolve_bin", return_value=r"C:\npm\mcode.cmd"), \
+                    patch.object(worker, "_create_windows_prompt_dir", side_effect=lambda d: d.mkdir(parents=True, exist_ok=True)), \
+                    patch.object(worker.tempfile, "gettempdir", return_value=str(prompt_dir)), \
+                    patch.object(worker, "execute", side_effect=fake_execute):
+                rc, _, _ = worker.run_minimax(ctx, worker.UI("off"))
+            self.assertEqual(rc, 0)
+            self.assertIn("--append-system-prompt-file", captured["cmd"])
+            self.assertNotIn("--append-system-prompt", captured["cmd"])
+            self.assertTrue(captured["sys_file_exists_during_run"])
+            self.assertIn("do not run git commit or git push", captured["sys_file_text"])
+            self.assertFalse(captured["sys_file_path"].exists())
 
 
 if __name__ == "__main__":

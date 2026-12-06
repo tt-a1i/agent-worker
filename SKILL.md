@@ -3,9 +3,9 @@ name: agent-worker
 description: >-
   Delegate repository implementation, debugging, plan/architecture critique, or
   independent cross-model code review to local coding agents (`codex`, `claude`,
-  `qoder`, `kimi`, `devin`) from any host agent (Claude Code, Codex,
+  `qoder`, `kimi`, `devin`, `minimax`) from any host agent (Claude Code, Codex,
   Antigravity, Cursor, etc.). Use when the user asks to delegate to
-  Codex/Claude/Qoder/Kimi/Devin or when a task materially benefits from an
+  Codex/Claude/Qoder/Kimi/Devin/MiniMax or when a task materially benefits from an
   autonomous edit-verify loop, parallel read-only reviews, or a fresh
   second-opinion critique of a design plan or diff.
 ---
@@ -27,8 +27,9 @@ description: >-
 | `qoder` | `Step-5`, `-e medium` | `Step-5`, `-e high` (or `-m MiniMax-M4` for heavy tasks) | Supports `--ephemeral`, `--resume`, `--fork` |
 | `kimi` | `~/.kimi-code/config.toml` `default_model` | Explicit `-m <alias>` if needed | No `--ephemeral` |
 | `devin` | `swe-2-1-high` (or `-m swe-2-1-medium`) | `-m swe-2-1-xhigh` / `swe-2-1-max` if needed | No `--fork`, no `--ephemeral` |
+| `minimax` | Built-in default (`-m` omitted, e.g. `minimax/MiniMax-M4`), `-e medium` | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`) | Uses `mcode`; no `--fork`, no `--ephemeral` |
 
-`--review` automatically defaults to `-e high` on `codex`/`claude`/`qoder` (and `opus` on `claude`).
+`--review` automatically defaults to `-e high` on `codex`/`claude`/`qoder`/`minimax` (and `opus` on `claude`).
 
 ## 2. Core Commands
 
@@ -36,7 +37,7 @@ Resolve `<skill-dir>` to this file's directory. Run `python3 "<skill-dir>/script
 
 - **Key flags**:
   - **Paths & output**: `-C <repo>`, `-d <out-dir>` (defaults to a fresh system temp dir; use a new dir per run so stale `out.md` is never misread), `-o <out-file>` (overrides `out.md`).
-  - **Model & limits**: `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--thinking <auto|on|off>` (UI reasoning preview).
+  - **Model & limits**: `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`/`minimax`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--thinking <auto|on|off>` (UI reasoning preview).
   - **Mode, config & checks**: `--review`, `--resume <sid>` / `--fork <sid>`, `--ephemeral`, `--include-user-config` / `--ignore-user-config` (`codex`/`claude`/`qoder`; Codex auto-keeps user config on custom providers), `--doctor [backend]` (local config & CLI version check, no model call).
 - **Process ownership**: run each worker in its own native background tool call (or sequentially in foreground if unsupported). Never detach with `&` + `sleep` polling or multiplex multiple workers in one shell command.
 - **Reading outcomes**:
