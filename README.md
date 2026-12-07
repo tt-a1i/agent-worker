@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `kimi` / `devin` / `minimax` 作为受控后台 Worker 与交叉审查员。**
+**让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `kimi` / `devin` / `minimax` / `pi` 作为受控后台 Worker 与交叉审查员。**
 
 *统一 CLI 入口 · 实时可读进度流 · 上下文零污染 · 进程组级干净回收 · 零第三方依赖*
 
@@ -57,7 +57,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 
 ## 特性
 
-- **统一入口**：`scripts/run_worker.py <backend> ...`，六个后端共享同一套参数与输出约定。
+- **统一入口**：`scripts/run_worker.py <backend> ...`，七个后端共享同一套参数与输出约定。
 - **实时进度**：把后端原始流式事件翻译成 `💬` 说明、`✏️` 文件改动、`🧪` 测试线索、`🤝` 子代理和 40 秒心跳，避免刷屏的原始日志。
 - **干净上下文**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
 - **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin / MiniMax 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
@@ -77,6 +77,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
   - `kimi`（Kimi Code）
   - `devin`（Devin 桌面版内置 CLI）
   - `mcode`（MiniMax Code CLI）
+  - `pi`（Pi Coding Agent，已验证 v1.8.0）
 - 在 `PATH` 和常见安装位置查找可执行文件，包括 Windows 上由 npm 安装的批处理脚本。也可用对应后端的环境变量指定路径。
 
 ## 快速开始
@@ -107,6 +108,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
 | `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`） |
+| `pi` | 省略 `-m` 和 `-e` 时，由 Pi 选择模型和推理力度 | 沿用日常默认值，可用 `-m provider/id[:thinking]` 和 `-e` 覆盖 |
 
 Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultrafast`，除非用户明确要求。
 
@@ -120,6 +122,9 @@ Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultraf
 | `kimi` | ❌ | ✅ 自动解析新会话 ID | ❌ 沿用用户配置 | ❌ |
 | `devin` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
 | `minimax` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
+| `pi` | ✅ `--no-session` | ✅ 自动解析新会话 ID | ❌ 沿用用户配置 | ❌ |
+
+Pi 的 `-e` 映射到 Pi CLI 的 `--thinking`，支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。运行器的 `--thinking <auto|on|off>` 控制进度中的推理预览。Pi 的 `--resume` 和 `--fork` 接受会话 ID 或 JSONL 路径。按路径续跑时，文件必须有有效的会话头，且其中的工作目录必须与 `-C` 一致。跨目录时用 `--fork` 创建分支会话。省略 `--review` 续跑或分叉时，运行器会恢复 Pi 的读、写、编辑和 shell 工具。
 
 `--ephemeral` 只在能真正关闭持久化的后端生效，且与 `--resume`/`--fork` 互斥。`kimi`/`devin`/`minimax` 会在启动前直接拒绝。Devin 从 `sessions.db` 读取事件，优先保存已确认会话主链中本轮的最终答复。数据库不可用、本轮归属不清或缺少最终文本时，改用清理过 ANSI 控制序列的 stdout，并记录原因。
 
@@ -141,7 +146,11 @@ EOF
 
 ### 只读评审
 
-用 `--review` 并行请多个模型独立审查、评审方案，或在发版前做只读终审。运行器会在自定义提示词中禁止修改文件、快照和临时产物。Codex 还为自定义评审启用只读沙箱，其余后端依靠提示词传达约束。
+用 `--review` 并行请多个模型独立审查、评审方案，或在发版前做只读终审。运行器会在自定义提示词中禁止修改文件、快照和临时产物。Codex 为自定义评审启用操作系统只读沙箱。Pi 只开放 `read`、`grep`、`find` 和 `ls`，并禁用扩展和 MCP。若模型由扩展注册，评审时需改用无需该扩展的模型。
+
+Pi 评审跳过启动时的包安装。有待迁移的 `.pi/commands`、会在仓库内创建设置锁的 `.pi/settings.json`，或仓库内的 Pi 配置目录时，运行器会在启动 Pi 前报错。若会话目录位于仓库内，可用 `--ephemeral` 做一次性评审，或把会话目录配置到仓库外，以便后续续跑。
+
+Pi 正常结束且最终答复含有非空白文本时才返回成功。空答复或只有推理内容的答复会写入失败摘要。
 
 ```bash
 # Codex 原生 diff 评审
@@ -180,7 +189,7 @@ EOF
 | `events.jsonl` | 后端原始事件流 |
 | `failure.md` | 失败摘要（缺失后端二进制时除外），含退出码、状态、进度、会话 ID、日志尾部、下一步，以及可用时的最后输出摘录（最多 2048 字节） |
 | `stderr.log` | 后端 stderr，深入排查时与 `events.jsonl` 一起查看 |
-| `sid` | 新会话 ID（仅在确认后写入，用于 `--resume`/`--fork`） |
+| `sid` | 已确认的会话 ID，用于 `--resume`/`--fork`。Pi 只在找到磁盘会话文件后写入，按路径续跑时保存规范绝对路径。 |
 | `exit` | 最终退出码 |
 
 运行结束后会删除临时提示词文件。macOS 和 Linux 将文件保存在输出目录中，权限为 `0600`。Windows 将文件保存在用户临时目录下的独立目录中。
@@ -202,7 +211,7 @@ EOF
 | `AGENT_WORKER_<BACKEND>_BIN` | 覆盖后端可执行文件路径，如 `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | 覆盖 Devin 会话数据库路径（默认 `~/.local/share/devin/cli/sessions.db`） |
 
-单次运行可用 `--include-user-config` 保留用户配置，或用 `--ignore-user-config` 强制隔离。这两个选项互斥，优先级高于环境变量和配置文件。配置文件中，`"include_user_config": true` 保留所有后端的用户配置，`false` 强制隔离并关闭自动检测，`["codex", "claude"]` 为列出的后端保留用户配置。未列出的 Codex 仍可触发自动检测。Kimi、Devin 和 MiniMax 始终保留用户配置。
+单次运行可用 `--include-user-config` 保留用户配置，或用 `--ignore-user-config` 强制隔离。这两个选项互斥，优先级高于环境变量和配置文件。配置文件中，`"include_user_config": true` 保留所有后端的用户配置，`false` 强制隔离并关闭自动检测，`["codex", "claude"]` 为列出的后端保留用户配置。未列出的 Codex 仍可触发自动检测。Kimi、Devin、MiniMax 和 Pi 始终保留用户配置。Pi 保留 `PI_CODING_AGENT_DIR` 和 `PI_CODING_AGENT_SESSION_DIR`，并清理由父 Pi 会话注入的会话和模型变量。
 
 当没有显式设置 Codex 的配置模式时，运行器检查 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。顶层 `profile` 选中的 `[profiles.<name>]` 可以覆盖顶层的 `model_provider` 和 `openai_base_url`。生效配置若指定非 `openai` 的 provider、非空 `openai_base_url`，或在 `[model_providers.openai]` 中覆盖 `base_url`、`env_key` 等设置，运行器会提示已自动保留用户配置，并继续显式设置推理力度、服务档位和简洁推理摘要。
 

@@ -93,6 +93,9 @@ class WorkerTests(unittest.TestCase):
         env.pop("AGENT_WORKER_ALLOWED", None)
         env.pop("AGENT_WORKER_INCLUDE_USER_CONFIG", None)
         env["AGENT_WORKER_DEVIN_DB"] = str(self.dir / "isolated-devin.db")
+        if backend == "pi":
+            env["PI_CODING_AGENT_DIR"] = str(self.dir / "pi-agent")
+            env["PI_CODING_AGENT_SESSION_DIR"] = str(self.dir / "pi-sessions")
         if env_extra:
             env.update(env_extra)
         env[f"AGENT_WORKER_{backend.upper()}_BIN"] = str(mock)
@@ -493,7 +496,7 @@ class WorkerTests(unittest.TestCase):
         outdir = self.path("doctor-output")
         argv_file = self.path("doctor-argv")
         env = self.env_for("codex", mock, {"AGENT_WORKER_CONFIG": str(config), "MOCK_ARGV": str(argv_file)})
-        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN", "MINIMAX"):
+        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN", "MINIMAX", "PI"):
             env[f"AGENT_WORKER_{backend}_BIN"] = str(self.dir / f"absent-{backend}")
         for flags in ([], ["codex"], ["claude"]):
             with self.subTest(flags=flags):
@@ -1048,6 +1051,364 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(self.read(outdir, "exit").strip(), "1")
         self.assertIn("❌ 失败 (exit 1)", proc.stdout)
+
+    # ------------------------------------------------------------------ pi
+
+    def test_pi_streams_progress_and_saves_final_answer(self):
+        mock = self.write_mock("pi", """
+            from pathlib import Path
+            assert sys.argv[1:] == ["--print", "--mode", "json"]
+            prompt = sys.stdin.read()
+            assert "当前任务" in prompt and "git commit" in prompt
+            def emit(etype, **fields):
+                print(json.dumps({"type": etype, **fields}), flush=True)
+
+            header = {"type": "session", "version": 3, "id": "pi-full-id", "cwd": os.getcwd()}
+            print(json.dumps(header), flush=True)
+            emit("message_end", message={"role": "user", "content": [{"type": "text", "text": prompt}]})
+            sessions = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+            sessions.mkdir()
+            (sessions / "session.jsonl").write_text(json.dumps(header) + "\\n", encoding="utf-8")
+            emit("message_update", assistantMessageEvent={"type": "thinking_end", "content": "Inspect the tests"})
+            emit("message_end", message={"role": "assistant", "stopReason": "toolUse", "content": [
+                {"type": "text", "text": "Update the affected files."},
+                {"type": "toolCall", "id": "edit-1", "name": "edit", "arguments": {"path": "demo.py"}},
+            ], "usage": {"cost": {"total": 0.01}}})
+            emit("tool_execution_start", toolCallId="edit-1", toolName="edit", args={"path": "demo.py"})
+            emit("tool_execution_end", toolCallId="edit-1", toolName="edit", isError=False)
+            emit("tool_execution_start", toolCallId="test-1", toolName="bash", args={"command": "python -m pytest"})
+            emit("tool_execution_end", toolCallId="test-1", toolName="bash", isError=True)
+            emit("message_update", assistantMessageEvent={"type": "text_delta", "contentIndex": 0, "delta": "Draft"})
+            answer = {"role": "assistant", "stopReason": "stop", "content": [
+                {"type": "text", "text": "Final "}, {"type": "text", "text": "report"},
+            ], "usage": {"cost": {"total": 0.02}}}
+            emit("message_end", message=answer)
+            emit("turn_end", message=answer)
+            emit("agent_end", messages=[answer], willRetry=False)
+            emit("agent_settled", aborted=False)
+        """)
+        proc, outdir = self.run_cli("pi", mock, "--thinking", "on", stdin_text="当前任务")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for fragment in ("Pi · default", "Inspect the tests", "Update the affected files",
+                         "demo.py", "运行测试/检查中", "测试/检查未通过", "2 步 · $0.03"):
+            self.assertIn(fragment, proc.stdout)
+        self.assertEqual(self.read(outdir, "out.md"), "Final report")
+        self.assertEqual(self.read(outdir, "sid"), "pi-full-id\n")
+        self.assertEqual(self.read(outdir, "exit"), "0\n")
+        self.assertIn('"type": "agent_settled"', self.read(outdir, "events.jsonl"))
+
+    def test_pi_session_options_use_id_from_header(self):
+        mock = self.write_mock("pi", """
+            from pathlib import Path
+            mode = os.environ["EXPECTED_MODE"]
+            assert sys.argv[1:] == ["--print", "--mode", "json", "--model", "demo/model:low",
+                                    "--thinking", "max", *json.loads(os.environ["EXPECTED_ARGS"])]
+            assert "go" in sys.stdin.read()
+            header = {"type": "session", "version": 3, "id": mode + "-full-id", "cwd": os.getcwd()}
+            print(json.dumps(header))
+            if mode != "ephemeral":
+                sessions = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+                sessions.mkdir(exist_ok=True)
+                (sessions / (mode + ".jsonl")).write_text(json.dumps(header) + "\\n", encoding="utf-8")
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "ready"}],
+            }}))
+        """)
+        for mode, flags, forwarded in (
+            ("resume", ["--resume", "res"], ["--session", "res"]),
+            ("fork", ["--fork", "source session.jsonl"], ["--fork", "source session.jsonl"]),
+            ("ephemeral", ["--ephemeral"], ["--no-session"]),
+        ):
+            with self.subTest(mode=mode):
+                env = {"EXPECTED_MODE": mode, "EXPECTED_ARGS": json.dumps(forwarded)}
+                if mode != "ephemeral":
+                    env["EXPECTED_ARGS"] = json.dumps([*forwarded, "--tools", "+read,+bash,+edit,+write"])
+                proc, outdir = self.run_cli("pi", mock, "-m", "demo/model:low", "-e", "max",
+                                            *flags, prompt="go", env_extra=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(self.read(outdir, "out.md"), "ready")
+                if mode == "ephemeral":
+                    self.assertFalse((outdir / "sid").exists())
+                else:
+                    self.assertEqual(self.read(outdir, "sid"), f"{mode}-full-id\n")
+
+    def test_pi_review_uses_only_read_tools_and_keeps_config_paths(self):
+        mock = self.write_mock("pi", """
+            assert sys.argv[1:] == ["--print", "--mode", "json", "--no-session",
+                                    "--tools", "read,grep,find,ls", "--no-extensions", "--no-mcp", "--offline"]
+            assert os.environ["PI_CODING_AGENT_DIR"] == "../custom-agent"
+            assert os.environ["PI_CODING_AGENT_SESSION_DIR"] == "custom-sessions"
+            for key in ("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"):
+                assert key not in os.environ
+            assert "This is a read-only review." in sys.stdin.read()
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "reviewed"}],
+            }}))
+        """)
+        env = {"PI_CODING_AGENT_DIR": "../custom-agent", "PI_CODING_AGENT_SESSION_DIR": "custom-sessions"}
+        env.update(dict.fromkeys(("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"),
+                                 "parent-marker"))
+        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", "--ignore-user-config",
+                                    prompt="Read this change", env_extra=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "reviewed")
+
+    def test_pi_structured_failure_recovery_and_incomplete_response(self):
+        mock = self.write_mock("pi", """
+            prompt = sys.stdin.read()
+            mode = os.environ["EXPECTED_MODE"]
+            if mode == "cross-project":
+                assert prompt.splitlines()[0].lower() not in ("yes", "y")
+                print("Fork this session into current directory? [y/N] Aborted.")
+                sys.exit(0)
+            print(json.dumps({"type": "session", "version": 3, "id": "pi-id", "cwd": os.getcwd()}))
+            print(json.dumps({"type": "message_update", "assistantMessageEvent": {
+                "type": "text_delta", "contentIndex": 0, "delta": "Partial answer",
+            }}))
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error", "errorMessage": "No API key found for provider demo",
+            }}))
+            print(json.dumps({"type": "agent_end", "messages": [], "willRetry": mode == "retry"}))
+            if mode == "retry":
+                print(json.dumps({"type": "auto_retry_end", "success": True, "attempt": 2}))
+                print(json.dumps({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "Recovered"}],
+                }}))
+            print(json.dumps({"type": "agent_settled", "aborted": False}))
+        """)
+        failed, outdir = self.run_cli("pi", mock, prompt="go", env_extra={"EXPECTED_MODE": "fail"})
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        summary = self.read(outdir, "failure.md")
+        self.assertIn("No API key found", summary)
+        self.assertIn("Partial answer", summary)
+        self.assertIn("检查 Pi 所选模型的提供商认证和连接", summary)
+        self.assertFalse((outdir / "sid").exists())
+
+        recovered, outdir = self.run_cli("pi", mock, prompt="go", env_extra={"EXPECTED_MODE": "retry"})
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "Recovered")
+        self.assertFalse((outdir / "failure.md").exists())
+
+        aborted, outdir = self.run_cli("pi", mock, "--resume", "parent", prompt="yes",
+                                      env_extra={"EXPECTED_MODE": "cross-project"})
+        self.assertEqual(aborted.returncode, 1, aborted.stdout + aborted.stderr)
+        self.assertFalse((outdir / "sid").exists())
+        self.assertIn("跨项目会话请使用 --fork", self.read(outdir, "failure.md"))
+
+    def test_pi_review_rejects_startup_writes_before_launch(self):
+        mock = self.write_mock("pi", "raise AssertionError('Pi must not launch')")
+        argv = self.path("pi-argv")
+        project = self.repo / ".pi"
+        project.mkdir()
+        commands = project / "commands"
+        commands.mkdir()
+        env = {"MOCK_ARGV": str(argv)}
+        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", prompt="review", env_extra=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn(".pi/commands", self.read(outdir, "failure.md"))
+        self.assertTrue(commands.is_dir())
+        self.assertFalse((project / "prompts").exists())
+        self.assertFalse(argv.exists())
+
+        commands.rmdir()
+        for variable, value, detail, flags in (
+            ("PI_CODING_AGENT_SESSION_DIR", ".pi/review-sessions", "会话目录位于仓库内", []),
+            ("PI_CODING_AGENT_DIR", str(project / "agent"), "配置目录位于仓库内", ["--ephemeral"]),
+        ):
+            with self.subTest(variable=variable):
+                proc, outdir = self.run_cli("pi", mock, "--review", *flags, prompt="review",
+                                            env_extra={**env, variable: value})
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(detail, self.read(outdir, "failure.md"))
+                self.assertFalse((self.repo / value).exists())
+                self.assertFalse(argv.exists())
+
+        if os.name != "nt":
+            alias = self.dir / "sessions-alias"
+            alias.symlink_to(project, target_is_directory=True)
+            proc, outdir = self.run_cli("pi", mock, "--review", prompt="review", env_extra={
+                **env, "PI_CODING_AGENT_SESSION_DIR": str(alias / "sessions"),
+            })
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("会话目录位于仓库内", self.read(outdir, "failure.md"))
+            self.assertFalse(argv.exists())
+
+        settings = project / "settings.json"
+        settings.write_text("{}", encoding="utf-8")
+        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", prompt="review", env_extra=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("会在仓库内创建锁", self.read(outdir, "failure.md"))
+        self.assertFalse((project / "settings.json.lock").exists())
+        self.assertFalse(argv.exists())
+
+    def test_pi_review_checks_session_dir_from_settings_but_allows_ephemeral(self):
+        agent = self.path("pi-agent")
+        agent.mkdir()
+        sessions = self.repo / "sessions"
+        (agent / "settings.json").write_text(json.dumps({"sessionDir": str(sessions)}), encoding="utf-8")
+        mock = self.write_mock("pi", """
+            assert "--no-session" in sys.argv
+            sys.stdin.read()
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "reviewed"}],
+            }}))
+        """)
+        env = {"PI_CODING_AGENT_DIR": str(agent), "PI_CODING_AGENT_SESSION_DIR": ""}
+        proc, outdir = self.run_cli("pi", mock, "--review", prompt="review", env_extra=env)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("会话目录位于仓库内", self.read(outdir, "failure.md"))
+        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", prompt="review", env_extra=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(sessions.exists())
+
+    def test_pi_rejects_invalid_or_cross_repo_resume_paths_before_launch(self):
+        argv = self.path("pi-argv")
+        mock = self.write_mock("pi", "raise AssertionError('Pi must not launch')")
+        (self.repo / "empty.jsonl").touch()
+        (self.repo / "invalid.jsonl").write_text('{"type":"session","id":"abc"}\n', encoding="utf-8")
+        (self.repo / "bare-file").write_text("not a session", encoding="utf-8")
+        other = self.dir / "other"
+        other.mkdir()
+        session = self.path("cross-project.jsonl")
+        other_header = json.dumps({"type": "session", "id": "abc", "cwd": str(other)}) + "\n"
+        session.write_text(other_header, encoding="utf-8")
+        deceptive = self.repo / "deceptive.jsonl"
+        header = json.dumps({"type": "session", "id": "abc", "cwd": str(self.repo), "other": float("nan")})
+        deceptive.write_text(header + "\n" + other_header, encoding="utf-8")
+        for value, detail in (
+            ("missing.jsonl", "有效会话头"), ("./missing", "有效会话头"),
+            ("empty.jsonl", "有效会话头"), ("invalid.jsonl", "有效会话头"),
+            ("bare-file", "有效会话头"), ("deceptive.jsonl", "有效会话头"), (str(session), "--fork"),
+        ):
+            with self.subTest(value=value):
+                proc, outdir = self.run_cli("pi", mock, "--resume", value, prompt="fix",
+                                            env_extra={"MOCK_ARGV": str(argv)})
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(detail, self.read(outdir, "failure.md"))
+                self.assertFalse(argv.exists())
+                self.assertFalse((outdir / "sid").exists())
+        self.assertEqual((self.repo / "empty.jsonl").stat().st_size, 0)
+        self.assertFalse((self.repo / "missing.jsonl").exists())
+
+    def test_pi_external_resume_preserves_reusable_canonical_path(self):
+        session = self.dir / "external session.jsonl"
+        session.write_text(json.dumps({"type": "session", "id": "external", "cwd": str(self.repo)}) + "\n",
+                           encoding="utf-8")
+        mock = self.write_mock("pi", """
+            assert sys.argv[1:] == ["--print", "--mode", "json", "--session", os.environ["EXTERNAL_SESSION"],
+                                    "--tools", "+read,+bash,+edit,+write"]
+            assert "continue" in sys.stdin.read()
+            with open(sys.argv[sys.argv.index("--session") + 1], encoding="utf-8") as session:
+                print(session.readline(), end="")
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "continued"}],
+            }}))
+        """)
+        canonical = str(session.resolve())
+        value = "../external session.jsonl"
+        if os.name != "nt":
+            alias = self.repo / "session-link"
+            alias.symlink_to(session)
+            value = alias.name
+        for _ in range(2):
+            proc, outdir = self.run_cli("pi", mock, "--resume", value, prompt="continue",
+                                        env_extra={"EXTERNAL_SESSION": canonical})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            value = self.read(outdir, "sid").strip()
+            self.assertEqual(value, canonical)
+
+    def test_pi_review_then_resume_or_fork_restores_write_tools(self):
+        mock = self.write_mock("pi", """
+            from pathlib import Path
+            prompt = sys.stdin.read()
+            tools = sys.argv[sys.argv.index("--tools") + 1]
+            sessions = Path(os.environ["PI_CODING_AGENT_SESSION_DIR"])
+            sessions.mkdir(exist_ok=True)
+            if tools == "read,grep,find,ls":
+                assert "This is a read-only review." in prompt
+                sid = "review-id"
+                answer = "reviewed"
+            else:
+                assert tools == "+read,+bash,+edit,+write"
+                assert "This is a read-only review." not in prompt
+                assert json.loads((sessions / "review-id.jsonl").read_text(encoding="utf-8"))["tools"] == "read,grep,find,ls"
+                option = "--session" if "--session" in sys.argv else "--fork"
+                assert sys.argv[sys.argv.index(option) + 1] == "review-id"
+                sid = "review-id" if option == "--session" else "fork-id"
+                Path("write" + option + ".txt").write_text("fixed", encoding="utf-8")
+                answer = "fixed"
+            header = {"type": "session", "version": 3, "id": sid, "cwd": os.getcwd(), "tools": tools}
+            (sessions / (sid + ".jsonl")).write_text(json.dumps(header), encoding="utf-8")
+            print(json.dumps(header))
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": answer}],
+            }}))
+        """)
+        for option, expected_id in (("--resume", "review-id"), ("--fork", "fork-id")):
+            with self.subTest(option=option):
+                reviewed, outdir = self.run_cli("pi", mock, "--review", prompt="inspect")
+                self.assertEqual(reviewed.returncode, 0, reviewed.stdout + reviewed.stderr)
+                sid = self.read(outdir, "sid").strip()
+                fixed, outdir = self.run_cli("pi", mock, option, sid, prompt="fix the finding")
+                self.assertEqual(fixed.returncode, 0, fixed.stdout + fixed.stderr)
+                self.assertEqual(self.read(outdir, "sid").strip(), expected_id)
+                self.assertEqual((self.repo / ("write" + ("--session" if option == "--resume" else "--fork") + ".txt"))
+                                 .read_text(encoding="utf-8"), "fixed")
+
+    def test_pi_empty_final_answer_fails(self):
+        mock = self.write_mock("pi", """
+            sys.stdin.read()
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": json.loads(os.environ["FINAL_CONTENT"]),
+            }}))
+        """)
+        for content in ([], [{"type": "thinking", "thinking": "thinking only"}],
+                        [{"type": "text", "text": " \n\t "}]):
+            with self.subTest(content=content):
+                proc, outdir = self.run_cli("pi", mock, prompt="go",
+                                            env_extra={"FINAL_CONTENT": json.dumps(content)})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn("最终答复没有非空白文本", self.read(outdir, "failure.md"))
+
+    def test_pi_help_lists_supported_flags(self):
+        proc = self.run_argv("pi", self.path("missing-pi"), ["--help"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        help_text = " ".join(proc.stdout.split())
+        self.assertIn("codex/claude/qoder/pi only", help_text)
+        self.assertIn("codex/claude/qoder/devin/minimax/pi", help_text)
+
+    def test_pi_doctor_parses_version_after_warnings_and_accepts_config(self):
+        config = self.path("pi-config.json")
+        config.write_text('{"allowed_backends":["pi"], "include_user_config":["pi"]}', encoding="utf-8")
+        mock = self.write_mock("pi", """
+            assert sys.argv[1:] == ["--version"]
+            assert "PI_SESSION_ID" not in os.environ
+            print('Warning: No models match pattern "demo/model:low"', file=sys.stderr, flush=True)
+            print("1.8.0", flush=True)
+            print('Warning: No models match pattern "demo/model:high"', file=sys.stderr, flush=True)
+        """)
+        proc = self.run_argv("pi", mock, ["--doctor"], env_extra={
+            "AGENT_WORKER_CONFIG": str(config), "PI_SESSION_ID": "parent-marker",
+        })
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("allowed_backends: pi", proc.stdout)
+        self.assertIn("Pi · 已启用 · include_user_config: 保留", proc.stdout)
+        self.assertIn("PI_SESSION_ID", proc.stdout)
+        self.assertIn(f"{mock} · 1.8.0", proc.stdout)
+        self.assertNotIn("No models match", proc.stdout + proc.stderr)
+
+    def test_pi_rejects_invalid_capability_arguments(self):
+        missing = self.path("missing-pi")
+        for options, detail in (
+            (["-e", "auto"], "pi backend --effort must be one of"),
+            (["--base", "main"], "only supported by the codex backend"),
+            (["--ephemeral", "--resume", "parent"], "cannot be combined"),
+            (["--ephemeral", "--fork", "parent"], "cannot be combined"),
+        ):
+            with self.subTest(options=options):
+                proc = self.run_argv("pi", missing, [*options, "go"])
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(detail, proc.stderr)
 
     # ------------------------------------------------------------------ minimax
 

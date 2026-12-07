@@ -3,9 +3,9 @@ name: agent-worker
 description: >-
   Delegate repository implementation, debugging, plan/architecture critique, or
   independent cross-model code review to local coding agents (`codex`, `claude`,
-  `qoder`, `kimi`, `devin`, `minimax`) from any host agent (Claude Code, Codex,
+  `qoder`, `kimi`, `devin`, `minimax`, `pi`) from any host agent (Claude Code, Codex,
   Antigravity, Cursor, etc.). Use when the user asks to delegate to
-  Codex/Claude/Qoder/Kimi/Devin/MiniMax or when a task materially benefits from an
+  Codex/Claude/Qoder/Kimi/Devin/MiniMax/Pi or when a task materially benefits from an
   autonomous edit-verify loop, parallel read-only reviews, or a fresh
   second-opinion critique of a design plan or diff.
 ---
@@ -28,6 +28,7 @@ description: >-
 | `kimi` | `~/.kimi-code/config.toml` `default_model` | Explicit `-m <alias>` if needed | No `--ephemeral` |
 | `devin` | `swe-2-1-high` (or `-m swe-2-1-medium`) | `-m swe-2-1-xhigh` / `swe-2-1-max` if needed | No `--fork`, no `--ephemeral` |
 | `minimax` | Built-in default (`-m` omitted, e.g. `minimax/MiniMax-M4`), `-e medium` | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`) | Uses `mcode`; no `--fork`, no `--ephemeral` |
+| `pi` | Pi chooses the model and thinking level when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/id[:thinking]` and `-e` | Supports `--resume`, `--fork`, `--ephemeral`. Keeps Pi configuration and session directories. |
 
 `--review` automatically defaults to `-e high` on `codex`/`claude`/`qoder`/`minimax` (and `opus` on `claude`).
 
@@ -37,7 +38,7 @@ Resolve `<skill-dir>` to this file's directory. Run `python3 "<skill-dir>/script
 
 - **Key flags**:
   - **Paths & output**: `-C <repo>`, `-d <out-dir>` (defaults to a fresh system temp dir; use a new dir per run so stale `out.md` is never misread), `-o <out-file>` (overrides `out.md`).
-  - **Model & limits**: `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`/`minimax`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--thinking <auto|on|off>` (UI reasoning preview).
+  - **Model & limits**: `-m <model>`, `-e <effort>` (`codex`/`claude`/`qoder`/`minimax`/`pi`), `--tier <tier>` (`codex`), `--timeout <sec>`, `--thinking <auto|on|off>` (UI reasoning preview). Pi maps `-e` to its CLI's `--thinking` and accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
   - **Mode, config & checks**: `--review`, `--resume <sid>` / `--fork <sid>`, `--ephemeral`, `--include-user-config` / `--ignore-user-config` (`codex`/`claude`/`qoder`; Codex auto-keeps user config on custom providers), `--doctor [backend]` (local config & CLI version check, no model call).
 - **Process ownership**: run each worker in its own native background tool call (or sequentially in foreground if unsupported). Never detach with `&` + `sleep` polling or multiplex multiple workers in one shell command.
 - **Reading outcomes**:
@@ -58,7 +59,7 @@ EOF
 py -3 "<skill-dir>/scripts/run_worker.py" codex -C $repo 'Fix the issue where old tags reappear after saving twice (repro: pytest tests/test_tags.py -k save_twice). Leave changes uncommitted and explain how you verified the fix.'
 ```
 - Use `--skip-git-repo-check` only outside Git (`codex` only).
-- Use `--ephemeral` on `codex`/`claude`/`qoder` for one-shot probes or reviews you will not `--resume` (never combine with `--resume`/`--fork`; ephemeral runs do not write `sid`).
+- Use `--ephemeral` on `codex`/`claude`/`qoder`/`pi` for one-shot probes or reviews you will not `--resume` (never combine with `--resume`/`--fork`; ephemeral runs do not write `sid`).
 
 ### Review-and-Fix (default when a single branch warrants review)
 
@@ -69,7 +70,9 @@ When remaining risk or uncertainty justifies a second pass, hand the branch to a
 
 ### Read-only Review
 
-Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request. Only Codex custom `--review` enforces an OS read-only sandbox (`--sandbox read-only`); Codex native diff review and other backends rely on CLI/prompt instructions, so supply an OS sandbox if hard enforcement is required.
+Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request. Codex custom reviews use an OS read-only sandbox (`--sandbox read-only`). Pi custom reviews allow only `read`, `grep`, `find`, and `ls`, disable extensions and MCP, and include the read-only instructions in the prompt. Use an OS sandbox when the review requires filesystem-level enforcement.
+
+Pi reviews skip startup package installs and stop before launch if Pi would migrate project commands, lock project settings inside the checkout, or use an agent configuration directory inside the checkout. When the session directory is inside the checkout, use `--ephemeral` or configure session storage outside the checkout before running a resumable review.
 ```bash
 # Codex native diff review (--base / --commit / --uncommitted take no prompt):
 python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --review --base "$base"
@@ -84,7 +87,8 @@ EOF
 
 - **When to `--resume`**: reuse a lean session on the same backend and checkout via `--resume "$(cat "$d/sid")"` (PowerShell: `(Get-Content "$d/sid")`). When adopting findings from a read-only review, omit `--review`, state that the read-only restriction is lifted, list the accepted findings to fix in place, and ask the worker to rerun affected checks.
 - **Codex review caveat**: a custom `--review` prompt keeps tool reads inside the resumable session; native `--base`/`--commit`/`--uncommitted` review only returns findings to the parent session.
-- **When to start fresh / `--fork`**: once a session grows long, start a fresh worker with a concise handoff instead of re-billing a bloated transcript. Use `--fork` (`codex`/`claude`/`qoder`/`kimi`) to branch an approach.
+- **When to start fresh / `--fork`**: once a session grows long, start a fresh worker with a concise handoff instead of re-billing a bloated transcript. Use `--fork` (`codex`/`claude`/`qoder`/`kimi`/`pi`) to branch an approach. Pi accepts a session ID or JSONL path for both `--resume` and `--fork`. A resume path must name a valid session for the same working directory. Use `--fork` to bring a session into another checkout.
+- Pi restores read, write, edit, and shell tools when resuming or forking without `--review`. It records `sid` only after finding the session file on disk, and records its canonical path when resuming by path.
 
 ## 3. Guardrails, Safety & Host Acceptance
 

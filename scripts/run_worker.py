@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified worker runner: stream clean progress for codex/claude/qoder/kimi/devin/minimax and save reports to out.md."""
+"""Unified worker runner: stream progress from coding CLIs and save reports to out.md."""
 from __future__ import annotations
 
 import argparse
@@ -29,6 +29,8 @@ import time
 import unicodedata
 import uuid
 from ctypes import wintypes
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
 try:
     import tomllib
@@ -72,12 +74,13 @@ TIMELINE_RAIL = "      │"
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:@+-]+| +|[^A-Za-z0-9_./:@+-]")
 WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
-BACKENDS = ("codex", "claude", "qoder", "kimi", "devin", "minimax")
-TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin", "minimax": "MiniMax"}
-BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin", "minimax": "mcode"}
+BACKENDS = ("codex", "claude", "qoder", "kimi", "devin", "minimax", "pi")
+TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin", "minimax": "MiniMax", "pi": "Pi"}
+BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin", "minimax": "mcode", "pi": "pi"}
 NESTED_HOST_ENV = {
     "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
     "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
+    "pi": ("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"),
 }
 WINDOWS = os.name == "nt"
 FALLBACK_BINS = {
@@ -90,6 +93,7 @@ FALLBACK_BINS = {
         "~/.local/bin/devin",
     ],
     "minimax": ["~/.npm-global/bin/mcode", "~/.local/bin/mcode", "~/.minimax/bin/mcode"],
+    "pi": ["~/.bun/bin/pi", "~/.npm-global/bin/pi", "~/.local/bin/pi"],
 }
 if WINDOWS:
     for backend, candidates in FALLBACK_BINS.items():
@@ -107,6 +111,7 @@ if WINDOWS:
     FALLBACK_BINS["minimax"][:0] = [
         rf"%USERPROFILE%\.minimax\bin\mcode.{ext}" for ext in ("exe", "cmd")
     ]
+    FALLBACK_BINS["pi"].insert(0, r"%USERPROFILE%\.bun\bin\pi.exe")
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "WriteFile")
 BASH_TOOLS = ("Bash", "Shell")
@@ -121,10 +126,11 @@ DEVIN_POLL_INTERVAL = 1.0
 THINK_INTERVAL = 12.0
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
 ISOLATED_BACKENDS = ("codex", "claude", "qoder")
+PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 AUTH_CONNECTION_RE = re.compile(
     r"\b(?:http(?:/\d(?:\.\d)?)?(?: (?:status|error))?|api error|status(?: code)?)[:= ]+(?:401|403)\b"
     r"|\b(?:401 Unauthorized|403 Forbidden|authentication[ _](?:failed|required|error)|not logged in)\b"
-    r"|\binvalid_api_key\b"
+    r"|\b(?:invalid_api_key|no api[ _-]key found)\b"
     r"|\b(?:(?:invalid|incorrect|missing|expired) api[ _-]key|api[ _-]key (?:is )?(?:invalid|missing|required|not set))\b"
     r"|\b(?:(?:api|proxy|provider|upstream) connection (?:refused|failed|timed out)|econnrefused)\b"
     r"|\b(?:failed to connect to (?:the )?(?:api|proxy|provider)|(?:unknown|unsupported|unconfigured) model provider)\b",
@@ -787,6 +793,8 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
         return args.model or "swe-2-1-high", ""
     if backend == "minimax":
         return args.model or "", args.effort or ("high" if is_review else "medium")
+    if backend == "pi":
+        return args.model or "", args.effort or ""
     return args.model or "", ""
 
 
@@ -1999,6 +2007,228 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     return rc, st["steps"], ""
 
 
+def _pi_path(value: str, repo: pathlib.Path) -> pathlib.Path:
+    if value.startswith("file://"):
+        url = urlsplit(value)
+        if url.netloc.lower() not in ("", "localhost"):
+            if not WINDOWS:
+                raise ValueError("Pi 只支持本地 file:// 路径")
+            value = url2pathname(f"//{url.netloc}{url.path}")
+        else:
+            value = url2pathname(url.path)
+    elif value == "~" or value.startswith("~/") or (WINDOWS and value.startswith("~\\")):
+        value = str(pathlib.Path.home() / value[2:])
+    elif WINDOWS:
+        match = re.fullmatch(r"/(?:mnt/|cygdrive/)?([a-zA-Z])(?:/(.*))?", value)
+        if match:
+            value = match[1] + ":/" + (match[2] or "")
+    return pathlib.Path(os.path.abspath(repo / value)).resolve()
+
+
+def _pi_session_header(path: pathlib.Path) -> dict:
+    def reject_constant(value: str) -> None:
+        raise ValueError(f"Invalid JSON constant: {value}")
+
+    try:
+        if not path.is_file():
+            return {}
+        with path.open("rb") as fh:
+            line = fh.readline(1024 * 1024 + 1)
+        if len(line) > 1024 * 1024:
+            return {}
+        header = json.loads(line.decode("utf-8"), parse_constant=reject_constant)
+    except (OSError, ValueError, RecursionError):
+        return {}
+    if isinstance(header, dict) and header.get("type") == "session":
+        sid, cwd = header.get("id"), header.get("cwd")
+        if (isinstance(sid, str) and sid.strip() and isinstance(cwd, str)
+                and os.path.isabs(cwd) and "\0" not in cwd):
+            return header
+    return {}
+
+
+def _pi_resume_path(value: str, repo: pathlib.Path) -> pathlib.Path | None:
+    if not ("/" in value or "\\" in value or value.lower().endswith(".jsonl")
+            or os.path.lexists(repo / value)):
+        return None
+    path = _pi_path(value, repo)
+    header = _pi_session_header(path)
+    if not header:
+        raise ValueError(f"Pi 会话文件必须存在、非空且以有效会话头开头: {path}")
+    cwd = pathlib.Path(header["cwd"]).resolve()
+    if cwd != repo and not (cwd.is_dir() and cwd.samefile(repo)):
+        raise ValueError(f"Pi 会话工作目录为 {cwd}。请用 --fork 分叉，或用 -C 指定该目录。")
+    return path
+
+
+def _pi_session_directory(repo: pathlib.Path, agent_dir: pathlib.Path) -> pathlib.Path:
+    value = os.environ.get("PI_CODING_AGENT_SESSION_DIR")
+    if not value:
+        # Pi loads project settings over global settings before runtime trust checks.
+        for path in (repo / ".pi/settings.json", agent_dir / "settings.json"):
+            try:
+                settings = json.loads(path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError, RecursionError):
+                continue
+            if isinstance(settings, dict) and "sessionDir" in settings:
+                value = settings["sessionDir"]
+                break
+    if isinstance(value, str) and value:
+        return _pi_path(value, repo)
+    encoded_cwd = re.sub(r"[/\\:]", "-", str(repo).lstrip("/\\"))
+    return (agent_dir / "sessions" / f"--{encoded_cwd}--").resolve()
+
+
+def _pi_inside(path: pathlib.Path, repo: pathlib.Path) -> bool:
+    return any(part == repo or (part.is_dir() and part.samefile(repo))
+               for part in (path, *path.parents))
+
+
+def _pi_review_preflight(repo: pathlib.Path, agent_dir: pathlib.Path, session_dir: pathlib.Path | None) -> None:
+    project = repo / ".pi"
+    if (project / "commands").exists() and not (project / "prompts").exists():
+        raise ValueError("Pi 评审已停止：启动会把 .pi/commands 重命名为 .pi/prompts。请先单独处理迁移。")
+    if (project / "settings.json").exists() and _pi_inside(project.resolve(), repo):
+        raise ValueError("Pi 评审已停止：启动读取 .pi/settings.json 时会在仓库内创建锁。")
+    if _pi_inside(agent_dir, repo):
+        raise ValueError("Pi 评审已停止：配置目录位于仓库内。请将 PI_CODING_AGENT_DIR 指向仓库外。")
+    if session_dir is not None and _pi_inside(session_dir, repo):
+        raise ValueError("Pi 评审已停止：会话目录位于仓库内。请使用 --ephemeral，或将会话目录配置到仓库外。")
+
+
+def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
+    a = ctx.a
+    try:
+        repo = pathlib.Path(ctx.repo).resolve()
+        resume_path = _pi_resume_path(a.resume, repo) if a.resume is not None else None
+        agent_dir = _pi_path(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent", repo)
+        session_dir = None if a.ephemeral or resume_path else _pi_session_directory(repo, agent_dir)
+        if ctx.is_review:
+            _pi_review_preflight(repo, agent_dir, session_dir)
+    except (OSError, ValueError, RuntimeError) as exc:
+        ctx.record_status(str(exc), error=True)
+        log_error(ctx, f"❌ {exc}", mode="w")
+        return 2, 0, ""
+
+    cmd = [resolve_bin("pi", cwd=ctx.repo), "--print", "--mode", "json"]
+    if ctx.model:
+        cmd.extend(["--model", ctx.model])
+    if ctx.effort:
+        cmd.extend(["--thinking", ctx.effort])
+    if a.resume is not None:
+        cmd.extend(["--session", str(resume_path) if resume_path else a.resume])
+    elif a.fork is not None:
+        cmd.extend(["--fork", a.fork])
+    elif a.ephemeral:
+        cmd.append("--no-session")
+    if ctx.is_review:
+        cmd.extend(["--tools", "read,grep,find,ls", "--no-extensions", "--no-mcp", "--offline"])
+    elif a.resume is not None or a.fork is not None:
+        cmd.extend(["--tools", "+read,+bash,+edit,+write"])
+
+    st = {"steps": 0}
+    seen_tools = set()
+    test_tools = set()
+    partial = []
+    final_text = ""
+    stop_reason = ""
+    error = ""
+    total_cost = 0.0
+    session_id = ""
+
+    def handle_event(ev: dict) -> None:
+        nonlocal final_text, stop_reason, error, total_cost, session_id
+        etype = ev.get("type")
+        if etype == "session":
+            sid = ev.get("id")
+            if isinstance(sid, str) and sid.strip():
+                session_id = sid
+        elif etype == "message_update":
+            update = ev.get("assistantMessageEvent")
+            if not isinstance(update, dict):
+                return
+            if update.get("type") == "text_delta" and isinstance(update.get("delta"), str):
+                partial.append(update["delta"])
+            elif update.get("type") == "thinking_end" and isinstance(update.get("content"), str):
+                ui.thought(update["content"])
+        elif etype == "message_end":
+            msg = ev.get("message")
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                return
+            txt = content_text(msg.get("content"))
+            ctx.record_output(txt or "".join(partial))
+            partial.clear()
+            stop_reason = msg.get("stopReason") or ""
+            error = ""
+            if stop_reason in ("error", "aborted", "length"):
+                error = msg.get("errorMessage") or {
+                    "error": "Pi 请求失败",
+                    "aborted": "Pi 请求已中止",
+                    "length": "Pi 响应达到输出长度限制",
+                }[stop_reason]
+            elif stop_reason == "toolUse":
+                cleaned = clean_progress_text(txt)
+                if cleaned:
+                    ui.note(cleaned)
+            else:
+                final_text = txt
+            usage = msg.get("usage")
+            cost = usage.get("cost") if isinstance(usage, dict) else None
+            amount = cost.get("total") if isinstance(cost, dict) else None
+            if isinstance(amount, (int, float)):
+                total_cost += amount
+        elif etype == "tool_execution_start":
+            ctx.work_started = True
+            name = ev.get("toolName", "")
+            tid = ev.get("toolCallId")
+            args = parse_tool_args(ev.get("args"))
+            label = {"edit": "Edit", "write": "Write", "bash": "Bash", "powershell": "Shell"}.get(name, name)
+            handle_tools([{"id": tid, "name": label, "arguments": args}], ctx, ui, st, seen_tools)
+            command = args.get("command")
+            if tid and label in BASH_TOOLS and isinstance(command, str) and TEST_BUILD_RE.search(command):
+                test_tools.add(tid)
+        elif etype == "tool_execution_end" and ev.get("toolCallId") in test_tools:
+            test_tools.discard(ev["toolCallId"])
+            if ev.get("isError"):
+                ui.sub("⚠️", "测试/检查未通过，继续处理…")
+        elif etype == "auto_retry_end" and ev.get("success") is False:
+            error = ev.get("finalError") or error or "Pi 重试失败"
+        elif etype == "agent_settled" and ev.get("aborted"):
+            error = error or "Pi 请求已中止"
+
+    # Keep the prompt off argv and prevent its first line from being interpreted as
+    # an affirmative answer to Pi's cross-project --session confirmation.
+    prompt = f"{worker_instructions(ctx)}\n\n{ctx.prompt}"
+    with ctx.events_file.open("w", encoding="utf-8") as ev_out:
+        rc = execute(ctx, cmd, cwd=repo, feed_bytes=prompt.encode("utf-8"),
+                     sink=jsonl_sink(ev_out, handle_event),
+                     heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]))
+
+    # Pi emits the header before auth checks and message_end before it writes the
+    # message. Confirm the session on disk once the child has finished.
+    if session_id and not a.ephemeral:
+        if resume_path and _pi_session_header(resume_path).get("id") == session_id:
+            ctx.record_session(str(resume_path))
+        elif session_dir is not None and any(
+                _pi_session_header(path).get("id") == session_id for path in session_dir.glob("*.jsonl")):
+            ctx.record_session(session_id)
+    if partial:
+        ctx.record_output("".join(partial))
+    if not rc and not error:
+        if stop_reason != "stop":
+            error = "Pi 未返回完整答复"
+            if a.resume is not None and not session_id:
+                error += "，跨项目会话请使用 --fork"
+        elif not final_text.strip():
+            error = "Pi 最终答复没有非空白文本"
+    if error:
+        ctx.record_status(str(error), error=True)
+        ui.status("⚠️", f"Pi 错误: {str(error)[:160]}")
+        rc = rc or 1
+    rc = write_report(ctx, final_text, rc, ui)
+    return rc, st["steps"], fmt_cost(total_cost, None)
+
+
 def _resolve_devin_sid(conn: sqlite3.Connection, sid: str) -> str:
     row = conn.execute("SELECT id FROM sessions WHERE id = ?", (sid,)).fetchone()
     if row:
@@ -2377,7 +2607,7 @@ def positive_seconds(raw: str) -> float:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Run a local coding CLI (codex/claude/qoder/kimi/devin/minimax) with live progress and isolated logs."
+        description=f"Run a local coding CLI ({'/'.join(BACKENDS)}) with live progress and isolated logs."
     )
     ap.add_argument("backend", nargs="?", choices=BACKENDS, help="Worker backend to run or diagnose")
     ap.add_argument("--doctor", action="store_true", help="Check configuration and CLI versions without running a task")
@@ -2389,8 +2619,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-e", "--effort", default="", help="Reasoning effort (backend-aware defaults when omitted)")
     ap.add_argument("--tier", default="default", help="Codex service_tier (keep default unless user explicitly asks)")
     mode = ap.add_mutually_exclusive_group()
-    mode.add_argument("-r", "--resume", default=None, metavar="SID", help="Resume an existing session ID")
-    mode.add_argument("--fork", default=None, metavar="SID", help="Fork an existing session ID into a new session")
+    mode.add_argument("-r", "--resume", default=None, metavar="SID", help="Resume an existing session (Pi also accepts a JSONL path)")
+    mode.add_argument("--fork", default=None, metavar="SID", help="Fork an existing session (Pi also accepts a JSONL path)")
     mode.add_argument("--review", action="store_true", help="Review mode / review default model")
     target = ap.add_mutually_exclusive_group()
     target.add_argument("--base", default="", help="Codex: review diff against base branch (implies --review)")
@@ -2403,9 +2633,9 @@ def build_parser() -> argparse.ArgumentParser:
     user_config.add_argument("--ignore-user-config", dest="include_user_config", action="store_false",
                              help="Force isolated mode and skip Codex provider detection")
     ap.add_argument("--ephemeral", "--no-session-persistence", dest="ephemeral", action="store_true",
-                    help="Do not persist the session (codex/claude/qoder only; never with --resume/--fork)")
+                    help="Do not persist the session (codex/claude/qoder/pi only; never with --resume/--fork)")
     ap.add_argument("--thinking", choices=("auto", "on", "off"), default="auto",
-                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin/minimax): auto (after 12s without 💬), on, or off")
+                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin/minimax/pi): auto (after 12s without 💬), on, or off")
     ap.add_argument("--heartbeat", type=int, default=40, help="Seconds of silence before printing a heartbeat")
     ap.add_argument("prompt", nargs="?", default="", help="Prompt text (reads UTF-8 stdin if omitted)")
     return ap
@@ -2764,6 +2994,9 @@ def probe_version(path: str, *, backend: str | None = None, cwd=None, timeout=5.
         first_line = version.splitlines()[0][:200] if version else ""
         if proc.returncode:
             return f"版本探测失败 (exit {proc.returncode})" + (f" · {first_line}" if first_line else "")
+        if backend == "pi":
+            match = re.search(r"^v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?[ \t\r]*$", version, re.MULTILINE)
+            return match.group().strip() if match else "未返回版本"
         return first_line or "未返回版本"
     finally:
         try:
@@ -2799,7 +3032,7 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
         nested_keys = nested_host_env_keys(backend)
         if nested_keys:
             print(f"  嵌套宿主变量: 已检测到 {', '.join(nested_keys)}（启动时将自动清理）")
-        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax") else None
+        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax", "pi") else None
         try:
             path = resolve_bin(backend, cwd=cwd)
         except _BackendNotFound:
@@ -2820,6 +3053,9 @@ def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
             and ctx.backend in ISOLATED_BACKENDS and (ctx.is_review or not has_progress)
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return "当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试"
+    if (ctx.backend == "pi" and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
+            and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
+        return "检查 Pi 所选模型的提供商认证和连接后再继续"
     if not ctx.is_review and has_progress:
         action = "先检查工作区改动和失败原因"
         if ctx.sid and not ctx.a.ephemeral:
@@ -2950,6 +3186,8 @@ def main() -> int:
         ap.error(f"{args.backend} backend does not support --ephemeral")
     if args.ephemeral and (args.resume is not None or args.fork is not None):
         ap.error("--ephemeral cannot be combined with --resume or --fork")
+    if args.backend == "pi" and args.effort and args.effort not in PI_EFFORTS:
+        ap.error(f"pi backend --effort must be one of: {', '.join(PI_EFFORTS)}")
 
     is_review = bool(args.review or fixed_review_target)
 
@@ -3002,7 +3240,7 @@ def main() -> int:
         mode_label = "review" if is_review else "exec"
 
     meta_parts = []
-    if ctx.backend in ("codex", "claude", "qoder", "minimax"):
+    if ctx.effort:
         meta_parts.append(ctx.effort)
     if ctx.backend == "codex" and args.tier != "default":
         meta_parts.append(args.tier)
@@ -3030,6 +3268,8 @@ def main() -> int:
             rc, steps, cost = run_kimi(ctx, ui)
         elif ctx.backend == "minimax":
             rc, steps, cost = run_minimax(ctx, ui)
+        elif ctx.backend == "pi":
+            rc, steps, cost = run_pi(ctx, ui)
         else:
             rc, steps, cost = run_devin(ctx, ui)
     except _BackendNotFound as exc:
