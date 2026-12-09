@@ -1615,6 +1615,112 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("Retrying.", proc.stdout)
         self.assertNotIn("Foreign", proc.stdout)
 
+    def test_opencode_reconcile_replay_after_stop_preserves_report_and_cost(self):
+        mock = self.write_mock("opencode", """
+            def emit(kind, msg, **part):
+                print(json.dumps({"type": kind, "sessionID": "ses_root",
+                                  "part": {"messageID": msg, **part}}), flush=True)
+            emit("step_start", "msg_first", id="pf1")
+            emit("text", "msg_first", text="Working.")
+            emit("step_finish", "msg_first", id="sf1", reason="tool-calls", cost=0.11)
+            emit("step_start", "msg_final", id="pf2")
+            emit("text", "msg_final", text="Final report.")
+            emit("step_finish", "msg_final", id="sf2", reason="stop", cost=0.22)
+            # Reconcile replays old/final steps (including costs) after stop.
+            emit("step_start", "msg_first", id="pf1")
+            emit("step_finish", "msg_first", id="sf1", reason="tool-calls", cost=0.11)
+            emit("step_start", "msg_final", id="pf2")
+            emit("step_finish", "msg_final", id="sf2", reason="stop", cost=0.22)
+            print(json.dumps({"type": "step_start", "sessionID": "ses_root", "part": {"id": "pf-empty"}}))
+            print(json.dumps({"type": "step_finish", "sessionID": "ses_root",
+                              "part": {"id": "sf-empty", "reason": "tool-calls", "cost": 0.50}}))
+        """)
+        proc, outdir = self.run_cli("opencode", mock, prompt="go")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "Final report.")
+        self.assertIn("$0.33", proc.stdout)
+        self.assertNotIn("$0.44", proc.stdout)
+        self.assertNotIn("$0.94", proc.stdout)
+        self.assertNotIn("Final report.", proc.stdout)
+        self.assertFalse((outdir / "failure.md").exists())
+
+    def test_opencode_retry_and_background_wait_are_visible_without_failing(self):
+        mock = self.write_mock("opencode", """
+            print(json.dumps({"type": "retry", "sessionID": "ses_root", "attempt": 2,
+                              "error": {"message": "provider connection refused; retrying"}}), flush=True)
+            print(json.dumps({"type": "background_wait", "sessionID": "ses_root"}), flush=True)
+            print(json.dumps({"type": "step_start", "sessionID": "ses_root", "part": {"messageID": "m1"}}))
+            print(json.dumps({"type": "text", "sessionID": "ses_root",
+                              "part": {"messageID": "m1", "text": "Done."}}))
+            print(json.dumps({"type": "step_finish", "sessionID": "ses_root",
+                              "part": {"messageID": "m1", "reason": "stop"}}))
+        """)
+        proc, outdir = self.run_cli("opencode", mock, prompt="go")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "Done.")
+        self.assertIn("重试", proc.stdout)
+        self.assertIn("attempt=2", proc.stdout)
+        self.assertIn("provider connection refused", proc.stdout)
+        self.assertIn("等待后台任务", proc.stdout)
+        self.assertFalse((outdir / "failure.md").exists())
+
+    def test_opencode_tool_incomplete_first_event_then_completed_and_empty_id(self):
+        mock = self.write_mock("opencode", """
+            def emit(kind, msg, **part):
+                print(json.dumps({"type": kind, "sessionID": "ses_root",
+                                  "part": {"messageID": msg, **part}}), flush=True)
+            def tool(name, call, args, status="running", **details):
+                part = {"tool": name, "state": dict(status=status, input=args, **details)}
+                if call is not None:
+                    part["callID"] = call
+                emit("tool_use", "msg1", **part)
+            emit("step_start", "msg1")
+            tool("bash", "t-bash", {"command": ""})
+            tool("edit", "t-edit", {"filePath": ""})
+            tool("bash", "t-bash", {"command": "pytest -q"})
+            tool("edit", "t-edit", {"filePath": "fixed.py"})
+            tool("bash", None, {"command": "pytest -q"})
+            tool("bash", None, {"command": "pytest -q"}, status="completed", metadata={"exit": 9})
+            tool("bash", "t-bash", {"command": "pytest -q"}, status="completed", metadata={"exit": 3})
+            emit("step_finish", "msg1", reason="tool-calls", cost=0.1)
+            emit("step_start", "msg2")
+            emit("text", "msg2", text="Done.")
+            emit("step_finish", "msg2", reason="stop", cost=0.1)
+        """)
+        proc, outdir = self.run_cli("opencode", mock, prompt="go")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "Done.")
+        self.assertIn("✏️ fixed.py", proc.stdout)
+        self.assertEqual(proc.stdout.count("✏️ fixed.py"), 1)
+        self.assertIn("🧪 运行测试/检查中", proc.stdout)
+        self.assertIn("测试未通过 (exit=3)", proc.stdout)
+        self.assertNotIn("exit=9", proc.stdout)
+
+    def test_opencode_reasoning_only_and_blank_stop_are_not_reports(self):
+        cases = (
+            ('{"type":"reasoning","part":{"text":"Only thinking here"}}', "reasoning"),
+            ('{"type":"text","part":{"text":"   \\n\\t  "}}', "blank"),
+        )
+        for event, label in cases:
+            with self.subTest(label=label):
+                mock = self.write_mock("opencode", f"""
+                    print({event!r})
+                    print('{{"type":"step_finish","part":{{"reason":"stop"}}}}')
+                """)
+                proc, outdir = self.run_cli("opencode", mock, prompt="go")
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertEqual(self.read(outdir, "out.md"), "")
+                self.assertIn("未返回包含正文的完整答复", self.read(outdir, "failure.md"))
+
+    def test_opencode_doctor_parses_bare_version(self):
+        mock = self.write_mock("opencode", """
+            assert sys.argv[1:] == ["--version"], sys.argv
+            print("2.4.6")
+        """)
+        proc = self.run_argv("opencode", mock, ["--doctor", "--ignore-user-config"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("· 2.4.6", proc.stdout)
+
     def test_opencode_fork_error_keeps_native_exit_without_recording_parent(self):
         mock = self.write_mock("opencode", """
             print('{"type":"error","sessionID":"ses_parent","error":{"message":"Fork failed"}}')
@@ -2673,6 +2779,27 @@ class RunnerUnitTests(unittest.TestCase):
         cls.worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.worker)
 
+    def test_opencode_edit_paths_unified_diff(self):
+        worker = self.worker
+        diff = (
+            "--- a/src/foo.py\t2026-01-01\n"
+            "+++ b/src/foo.py\n"
+            "--- /dev/null\n"
+            "+++ b/new.py\n"
+            "--- plain.py\n"
+            "+++ plain.py\n"
+        )
+        self.assertEqual(
+            worker._opencode_edit_paths({"patchText": diff}),
+            ["src/foo.py", "new.py", "plain.py"],
+        )
+        self.assertEqual(worker._opencode_edit_paths({"filePath": "x.py"}), ["x.py"])
+        self.assertEqual(worker._opencode_edit_paths({"filePath": ""}), [])
+
+    @unittest.skipIf(os.name == "nt", "POSIX fallback paths")
+    def test_opencode_fallback_includes_usr_local_bin(self):
+        self.assertIn("/usr/local/bin/opencode", self.worker.FALLBACK_BINS["opencode"])
+
     def test_failure_after_output_directory_was_cleaned(self):
         worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
@@ -3232,6 +3359,38 @@ class RunnerUnitTests(unittest.TestCase):
             )
         self.assertEqual(rc, 124)
         self.assertIs(signal.getsignal(signal.SIGINT), old)
+
+    @unittest.skipIf(os.name == "nt", "POSIX timeout SIGTERM grace")
+    def test_timeout_sends_sigterm_before_sigkill(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp:
+            cleanup = pathlib.Path(temp) / "timeout-cleanup"
+            code = (
+                "import signal, sys, time\n"
+                f"def _term(*_): open({str(cleanup)!r}, 'w', encoding='utf-8').write('term'); sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, _term)\n"
+                "time.sleep(10)\n"
+            )
+            ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False, timed_out=False)
+            start = time.monotonic()
+            rc = worker.execute(
+                ctx, [sys.executable, "-c", code],
+                sink=worker.RawSink(), timeout=0.4, select_timeout=0.05,
+            )
+            self.assertEqual(rc, 124)
+            self.assertTrue(ctx.timed_out)
+            self.assertLess(time.monotonic() - start, 3.0)
+            self.assertEqual(cleanup.read_text(encoding="utf-8"), "term")
+
+            ctx2 = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr2.log", canceled=False, timed_out=False)
+            start = time.monotonic()
+            rc2 = worker.execute(
+                ctx2, [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"],
+                sink=worker.RawSink(), timeout=0.3, select_timeout=0.05,
+            )
+            self.assertEqual(rc2, 124)
+            self.assertTrue(ctx2.timed_out)
+            self.assertLess(time.monotonic() - start, 4.0)
 
     def test_threaded_execute_handles_repeated_sigint(self):
         worker = self.worker

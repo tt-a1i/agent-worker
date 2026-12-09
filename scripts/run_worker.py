@@ -102,8 +102,8 @@ FALLBACK_BINS = {
     "minimax": ["~/.npm-global/bin/mcode", "~/.local/bin/mcode", "~/.minimax/bin/mcode"],
     "pi": ["~/.bun/bin/pi", "~/.npm-global/bin/pi", "~/.local/bin/pi"],
     "opencode": [
-        "/opt/homebrew/bin/opencode", "~/.opencode/bin/opencode", "~/.local/bin/opencode",
-        "~/.bun/bin/opencode", "~/.npm-global/bin/opencode",
+        "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode", "~/.opencode/bin/opencode",
+        "~/.local/bin/opencode", "~/.bun/bin/opencode", "~/.npm-global/bin/opencode",
     ],
 }
 if WINDOWS:
@@ -1166,6 +1166,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
         cancel_forwarded = False
         killed = False
         timed_out = False
+        timeout_term_deadline = None
 
         def force_kill() -> None:
             if WINDOWS:
@@ -1231,10 +1232,16 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                     elif WINDOWS and not cancel_forwarded:
                         cancel_forwarded = True
                         _terminate_tree(proc, job)
+                if timeout_term_deadline is not None and not killed and now >= timeout_term_deadline:
+                    killed = True
+                    timeout_term_deadline = None
+                    force_kill()
                 wait = min(select_timeout, 0.2)
                 deadline_active = deadline is not None and cancel_deadline is None and not timed_out
                 if deadline_active:
                     wait = min(wait, max(0.0, deadline - now))
+                if timeout_term_deadline is not None:
+                    wait = min(wait, max(0.0, timeout_term_deadline - now))
                 if not eof:
                     if drain_deadline is not None:
                         wait = min(wait, 0.1, max(0.0, drain_deadline - now))
@@ -1253,8 +1260,12 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                 if deadline_active and cancel_deadline is None and time.monotonic() >= deadline:
                     timed_out = True
                     ctx.timed_out = True
-                    force_kill()
-                    killed = True
+                    if WINDOWS:
+                        force_kill()
+                        killed = True
+                    else:
+                        _killpg(pgid, signal.SIGTERM)
+                        timeout_term_deadline = time.monotonic() + 1.0
 
                 exited = proc.poll() is not None
                 if exited and eof:
@@ -2315,6 +2326,9 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     seen_tools = set()
     announced_tools = set()
     active_tests = set()
+    seen_messages = set()
+    settled_messages = set()
+    seen_step_finish_ids = set()
 
     def flush_progress() -> None:
         note = clean_progress_text("\n\n".join(pending_text))
@@ -2345,22 +2359,78 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             failed = True
             return
 
+        if etype in ("retry", "background_wait"):
+            if etype == "retry":
+                detail = _opencode_error_text(ev)
+                if detail == "unknown error":
+                    raw_part = ev.get("part")
+                    nested = raw_part if isinstance(raw_part, dict) else {}
+                    detail = str(nested.get("error") or nested.get("message") or ev.get("reason") or detail)
+                detail = detail.strip() or "unknown error"
+                attempt = None
+                for key in ("attempt", "retry_attempt", "attempts", "count"):
+                    value = ev.get(key)
+                    if type(value) is int:
+                        attempt = value
+                        break
+                if attempt is None and isinstance(ev.get("part"), dict):
+                    part_attempt = ev["part"].get("attempt")
+                    if type(part_attempt) is int:
+                        attempt = part_attempt
+                auth_error = ctx.auth_or_connection_error
+                ctx.record_status(detail, error=True)
+                ctx.auth_or_connection_error |= auth_error
+                label = f"重试 attempt={attempt}: {detail[:120]}" if attempt is not None else f"重试: {detail[:120]}"
+                ui.sub("🔁", label)
+            else:
+                detail = ev.get("message") or ev.get("description") or ""
+                raw_part = ev.get("part")
+                if not detail and isinstance(raw_part, dict):
+                    detail = raw_part.get("message") or raw_part.get("description") or ""
+                detail = str(detail).strip()
+                ui.sub("⏳", f"等待后台任务: {detail[:120]}" if detail else "等待后台任务…")
+            return
+
         part = ev.get("part")
         if not isinstance(part, dict):
             return
-        part_message = part.get("messageID")
+        raw_message = part.get("messageID")
+        part_message = raw_message if isinstance(raw_message, str) and raw_message else None
         # The CLI can replay missing parts from earlier messages after the final stop.
-        current = not (message_id and part_message and message_id != part_message)
+        settled_stop = stop_reason == "stop"
+        old_message = bool(part_message and (
+            part_message in settled_messages
+            or (message_id and part_message in seen_messages and part_message != message_id)
+        ))
+        current = not (message_id and part_message and message_id != part_message) and not old_message
+        if part_message and not old_message:
+            seen_messages.add(part_message)
         if etype == "step_start":
-            flush_progress()
-            message_id = part_message
-            stop_reason = ""
+            if settled_stop or old_message:
+                pass
+            else:
+                flush_progress()
+                if part_message:
+                    message_id = part_message
+                stop_reason = ""
         elif etype == "step_finish":
-            amount = part.get("cost")
-            if type(amount) in (int, float) and 0 < amount < math.inf:
-                total_cost += amount
-            if current:
+            raw_part_id = part.get("id")
+            part_id = raw_part_id if isinstance(raw_part_id, str) and raw_part_id else (
+                str(raw_part_id) if raw_part_id else None
+            )
+            duplicate_finish = bool(part_id and part_id in seen_step_finish_ids)
+            replay_finish = duplicate_finish or old_message or not current or settled_stop
+            if part_id:
+                seen_step_finish_ids.add(part_id)
+            if not replay_finish:
+                amount = part.get("cost")
+                if type(amount) in (int, float) and 0 < amount < math.inf:
+                    total_cost += amount
                 stop_reason = part.get("reason")
+                settled_id = part_message or message_id
+                if settled_id:
+                    settled_messages.add(settled_id)
+                    seen_messages.add(settled_id)
                 if stop_reason == "tool-calls":
                     flush_progress()
         elif etype in ("text", "reasoning"):
@@ -2387,20 +2457,26 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             state = parse_tool_args(part.get("state"))
             args = parse_tool_args(state.get("input"))
             if tool_id not in announced_tools and args:
-                if tool_id:
-                    announced_tools.add(tool_id)
                 if name in LOWERCASE_EDIT_TOOLS:
-                    for path in _opencode_edit_paths(args):
-                        ui.sub("✏️", short_path(path, ctx.repo))
+                    paths = _opencode_edit_paths(args)
+                    if paths:
+                        if tool_id:
+                            announced_tools.add(tool_id)
+                        for path in paths:
+                            ui.sub("✏️", short_path(path, ctx.repo))
                 elif name in LOWERCASE_TASK_TOOLS:
+                    if tool_id:
+                        announced_tools.add(tool_id)
                     desc = args.get("description") or args.get("subagent_type") or state.get("title") or "subagent"
                     ui.sub("🤖", f"子代理: {desc}")
                 elif name in LOWERCASE_BASH_TOOLS:
                     command = args.get("command")
                     if isinstance(command, str) and TEST_BUILD_RE.search(command):
+                        if tool_id:
+                            announced_tools.add(tool_id)
+                            active_tests.add(tool_id)
                         ui.sub("🧪", "运行测试/检查中…")
-                        active_tests.add(tool_id)
-            if tool_id in active_tests and state.get("status") in ("completed", "error"):
+            if tool_id and tool_id in active_tests and state.get("status") in ("completed", "error"):
                 active_tests.discard(tool_id)
                 exit_code = _opencode_test_exit(state)
                 if exit_code not in (0, None):
