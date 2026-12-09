@@ -1374,8 +1374,8 @@ class WorkerTests(unittest.TestCase):
         proc = self.run_argv("pi", self.path("missing-pi"), ["--help"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         help_text = " ".join(proc.stdout.split())
-        self.assertIn("codex/claude/qoder/pi only", help_text)
-        self.assertIn("codex/claude/qoder/devin/minimax/pi", help_text)
+        self.assertIn("codex/claude/qoder/pi/opencode only", help_text)
+        self.assertIn("codex/claude/qoder/devin/minimax/pi/opencode", help_text)
 
     def test_pi_doctor_parses_version_after_warnings_and_accepts_config(self):
         config = self.path("pi-config.json")
@@ -1409,6 +1409,247 @@ class WorkerTests(unittest.TestCase):
                 proc = self.run_argv("pi", missing, [*options, "go"])
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertIn(detail, proc.stderr)
+
+    # ------------------------------------------------------------------ opencode
+
+    def test_opencode_streams_progress_and_saves_only_final_text(self):
+        mock = self.write_mock("opencode", """
+            assert sys.argv[1:] == ["run", "--standalone", "--format", "json", "--auto", "--thinking"], sys.argv
+            assert os.path.normcase(os.path.realpath(os.getcwd())) == os.path.normcase(os.environ["MOCK_REPO"])
+            assert os.environ["OPENCODE_CONFIG"] == "custom-config"
+            assert os.environ["OPENCODE_CONFIG_CONTENT"] == "custom-content"
+            assert "OPENCODE" not in os.environ and "OPENCODE_SESSION_ID" not in os.environ
+            prompt = sys.stdin.buffer.read().decode("utf-8")
+            assert "当前任务" in prompt and "一句简短中文" in prompt
+            for rule in ("git commit", "git push", "密钥/凭证", "未请求的依赖", "仓库内创建报告文件"):
+                assert rule in prompt, prompt
+
+            def emit(kind, **part):
+                print(json.dumps({"type": kind, "sessionID": "ses_root", "part": part}), flush=True)
+
+            def tool(name, call, args, status="completed", **details):
+                emit("tool_use", tool=name, callID=call, state=dict(status=status, input=args, **details))
+
+            print("non-JSON startup warning")
+            emit("step_start", id="step1")
+            emit("reasoning", text="**Inspect the workspace**")
+            emit("text", text="我先查看文件。")
+            tool("glob", "glob", {"pattern": "*.py"})
+            tool("read", "read", {"filePath": "base.py"})
+            tool("edit", "edit", {"filePath": "one.py"}, status="running")
+            tool("edit", "edit", {"filePath": "one.py"})
+            tool("write", "write", {"FILE_PATH": "two.py"})
+            tool("patch", "patch", {"path": "three.py"})
+            tool("apply_patch", "apply_patch", {"patchText": "*** Begin Patch\\n*** Update File: four.py\\n"
+                                                "*** Move to: moved.py\\n*** Add File: five.py\\n*** End Patch"})
+            tool("bash", "test1", {"command": "python3 -m unittest"}, metadata={"exit": 0})
+            tool("task", "task", {"description": "Check the fixtures"})
+            tool("shell", "test2", {"command": "pytest"}, status="running")
+            tool("shell", "test2", {}, metadata={"metadata": {"exit": 2}}, output="2 failed")
+            tool("bash", "test3", {"command": "go test ./..."}, status="error")
+            emit("text", text="工具步骤结束。")
+            emit("step_finish", reason="tool-calls", cost=0.11, tokens={"input": 50})
+            emit("step_start", id="step2")
+            emit("step_finish", reason="tool-calls", cost=-2)
+            emit("step_start", id="step3")
+            emit("text", text="# 最终报告")
+            emit("text", text="检查完成。")
+            emit("step_finish", reason="stop", cost=0.22, tokens={"output": 10})
+        """)
+        report = self.path("custom-report.md")
+        proc, outdir = self.run_cli(
+            "opencode", mock, "--thinking", "on", "--ignore-user-config", "-o", str(report),
+            stdin_text="当前任务\n" + "长" * 40_000,
+            env_extra={"MOCK_REPO": os.path.realpath(self.repo), "OPENCODE_CONFIG": "custom-config",
+                       "OPENCODE_CONFIG_CONTENT": "custom-content", "OPENCODE": "1",
+                       "OPENCODE_SESSION_ID": "parent-session"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for fragment in ("OpenCode · default", "💭 Inspect the workspace", "💬 我先查看文件。", "💬 工具步骤结束。",
+                         "✏️ one.py", "✏️ two.py", "✏️ three.py", "✏️ four.py", "✏️ moved.py", "✏️ five.py",
+                         "🧪 运行测试/检查中", "⚠️ 测试未通过 (exit=2)", "⚠️ 测试/检查未通过",
+                         "🤖 子代理: Check the fixtures", "完成 · 10 步 · $0.33"):
+            self.assertIn(fragment, proc.stdout)
+        self.assertEqual(proc.stdout.count("✏️ one.py"), 1)
+        self.assertNotIn("最终报告", proc.stdout)
+        self.assertEqual(report.read_text(encoding="utf-8"), "# 最终报告\n\n检查完成。")
+        self.assertEqual(self.read(outdir, "sid"), "ses_root\n")
+        self.assertIn("non-JSON startup warning", self.read(outdir, "events.jsonl"))
+        self.assertFalse((outdir / "failure.md").exists())
+
+    def test_opencode_model_options_and_archived_session(self):
+        mock = self.write_mock("opencode", """
+            opts = sys.argv[1:]
+            assert opts == ["run", "--standalone", "--format", "json", "--auto", "--model",
+                            os.environ["EXPECTED_MODEL"], "--archived"], opts
+            assert "one brief sentence" in sys.stdin.buffer.read().decode("utf-8")
+            print('{"type":"reasoning","sessionID":"ses_archived","part":{"text":"Do not show this"}}')
+            print('{"type":"text","sessionID":"ses_archived","part":{"text":"Done."}}')
+            print('{"type":"step_finish","sessionID":"ses_archived","part":{"reason":"stop","cost":0}}')
+        """)
+        for flags, model in (
+            (["-m", "demo/model", "-e", "xhigh"], "demo/model#xhigh"),
+            (["-m", "demo/model#low"], "demo/model#low"),
+            (["-m", "demo/model"], "demo/model"),
+        ):
+            with self.subTest(flags=flags):
+                proc, outdir = self.run_cli("opencode", mock, "--ephemeral", "--thinking", "off", *flags,
+                                            prompt="go", env_extra={"EXPECTED_MODEL": model})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("💭", proc.stdout)
+                self.assertEqual(self.read(outdir, "out.md"), "Done.")
+                self.assertFalse((outdir / "sid").exists())
+                self.assertNotIn("$0.00", proc.stdout)
+
+    def test_opencode_rejects_invalid_options_before_launch(self):
+        mock = self.write_mock("opencode", "raise AssertionError('must not launch')")
+        for flags, message in (
+            (["-e", "high"], "--effort requires --model"),
+            (["-m", " ", "-e", "high"], "--effort requires --model"),
+            (["-m", "demo/model#low", "-e", "high"], "--effort cannot be combined with a #variant"),
+            (["-m", "demo/model", "-e", "off"], "--effort must be one of"),
+            (["-m", "demo/model", "-e", ""], "--effort must be one of"),
+            (["--ephemeral", "--resume", "ses_old"], "--ephemeral cannot be combined"),
+            (["--ephemeral", "--fork", "ses_old"], "--ephemeral cannot be combined"),
+            (["--review", "--resume", "ses_old"], "not allowed with argument --review"),
+            (["--review", "--fork", "ses_old"], "not allowed with argument --review"),
+        ):
+            with self.subTest(flags=flags):
+                proc = self.run_argv("opencode", mock, [*flags, "go"])
+                self.assertEqual(proc.returncode, 2)
+                self.assertIn(message, proc.stderr)
+
+    def test_opencode_review_then_resume_or_fork_with_build_agent(self):
+        mock = self.write_mock("opencode", """
+            opts = sys.argv[1:]
+            prompt = sys.stdin.buffer.read().decode("utf-8")
+            assert opts[:6] == ["run", "--standalone", "--format", "json", "--auto", "--thinking"], opts
+            if "--session" not in opts:
+                assert opts[6:] == ["--agent", "plan"], opts
+                assert "只读审查" in prompt and "禁止写入计划文件" in prompt
+                assert "禁止通过 shell" in prompt and "git commit" not in prompt
+                sid, answer = "ses_review", "Found a defect."
+            else:
+                assert opts[6:8] == ["--session", "ses_review"], opts
+                assert opts[-2:] == ["--agent", "build"], opts
+                assert "git commit" in prompt and "read-only review" not in prompt
+                if "--fork" in opts:
+                    assert opts[8:-2] == ["--fork"], opts
+                    print('{"type":"step_start","sessionID":"ses_review","part":{}}')
+                    sid = "ses_forked"
+                else:
+                    assert opts[8:-2] == [], opts
+                    sid = "ses_review"
+                answer = "Fixed the defect."
+            print(json.dumps({"type": "step_start", "sessionID": sid, "part": {}}))
+            print('{"type":"text","sessionID":"ses_child","part":{"text":"Unrelated text"}}')
+            print(json.dumps({"type":"text", "sessionID":sid, "part":{"text":answer}}))
+            print(json.dumps({"type":"step_finish", "sessionID":sid, "part":{"reason":"stop"}}))
+        """)
+        reviewed, outdir = self.run_cli("opencode", mock, "--review", prompt="审查改动")
+        self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
+        sid = self.read(outdir, "sid").strip()
+        self.assertEqual(sid, "ses_review")
+        self.assertEqual(self.read(outdir, "out.md"), "Found a defect.")
+        for option, expected in (("--resume", sid), ("--fork", "ses_forked")):
+            with self.subTest(option=option):
+                fixed, outdir = self.run_cli("opencode", mock, option, sid, prompt="Fix the defect")
+                self.assertEqual(fixed.returncode, 0, fixed.stderr)
+                self.assertEqual(self.read(outdir, "sid").strip(), expected)
+                self.assertEqual(self.read(outdir, "out.md"), "Fixed the defect.")
+
+    def test_opencode_structured_errors_fail_even_if_child_exits_zero(self):
+        mock = self.write_mock("opencode", """
+            payload = json.loads(os.environ["MOCK_ERROR"])
+            print(json.dumps({"type":"error", "sessionID":"ses_error", "error":payload}))
+            print('{"type":"text","sessionID":"ses_error","part":{"text":"Partial output"}}')
+            print('{"type":"step_finish","sessionID":"ses_error","part":{"reason":"stop"}}')
+        """)
+        for payload, message in (
+            ({"type": "AuthError", "message": "401 Unauthorized"}, "401 Unauthorized"),
+            ({"type": "AuthError", "data": {"message": "invalid_api_key"}}, "invalid_api_key"),
+            ("provider connection refused", "provider connection refused"),
+        ):
+            with self.subTest(payload=payload):
+                proc, outdir = self.run_cli("opencode", mock, prompt="go",
+                                            env_extra={"MOCK_ERROR": json.dumps(payload)})
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertIn(f"⚠️ OpenCode 错误: {message}", proc.stdout)
+                failure = self.read(outdir, "failure.md")
+                self.assertIn(message, failure)
+                self.assertIn("检查 OpenCode 所选模型的提供商认证和连接", failure)
+                self.assertIn("Partial output", failure)
+                self.assertEqual(self.read(outdir, "sid"), "ses_error\n")
+
+    def test_opencode_tool_only_step_does_not_become_report(self):
+        mock = self.write_mock("opencode", """
+            print('{"type":"text","part":{"text":"I will run the tests."}}')
+            print('{"type":"step_finish","part":{"reason":"tool-calls"}}')
+        """)
+        proc, outdir = self.run_cli("opencode", mock, prompt="go")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertIn("💬 I will run the tests.", proc.stdout)
+        self.assertEqual(self.read(outdir, "out.md"), "")
+        self.assertIn("未返回包含正文的完整答复", self.read(outdir, "failure.md"))
+
+    def test_opencode_reconciled_events_stay_with_their_step_and_session(self):
+        mock = self.write_mock("opencode", """
+            def emit(kind, msg, **part):
+                print(json.dumps({"type": kind, "sessionID": "ses_root",
+                                  "part": {"messageID": msg, **part}}))
+            print('{"type":"text","sessionID":"ses_other","part":{"text":"Foreign"}}')
+            emit("step_start", "msg_first")
+            emit("text", "msg_first", text="Retrying.")
+            emit("step_finish", "msg_first", reason="length")
+            emit("step_start", "msg_final")
+            emit("text", "msg_final", text="Done.")
+            emit("step_finish", "msg_final", reason="stop")
+            emit("text", "msg_first", text="Earlier progress.")
+            emit("tool_use", "msg_first", id="earlier", tool="read", state={})
+            print('{"type":"error","sessionID":"ses_other","error":{"message":"Foreign error"}}')
+        """)
+        proc, outdir = self.run_cli("opencode", mock, "--resume", "ses_root", prompt="go")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "Done.")
+        self.assertEqual(self.read(outdir, "sid").strip(), "ses_root")
+        self.assertIn("Retrying.", proc.stdout)
+        self.assertNotIn("Foreign", proc.stdout)
+
+    def test_opencode_fork_error_keeps_native_exit_without_recording_parent(self):
+        mock = self.write_mock("opencode", """
+            print('{"type":"error","sessionID":"ses_parent","error":{"message":"Fork failed"}}')
+            sys.exit(7)
+        """)
+        proc, outdir = self.run_cli("opencode", mock, "--fork", "ses_parent", prompt="go")
+        self.assertEqual(proc.returncode, 7)
+        self.assertEqual(self.read(outdir, "exit").strip(), "7")
+        self.assertFalse((outdir / "sid").exists())
+        self.assertIn("Fork failed", self.read(outdir, "failure.md"))
+
+    def test_opencode_doctor_probes_version_and_guides_missing_cli(self):
+        mock = self.write_mock("opencode", """
+            assert sys.argv[1:] == ["--version"], sys.argv
+            assert "OPENCODE" not in os.environ and "OPENCODE_SESSION_ID" not in os.environ
+            assert os.environ["OPENCODE_CONFIG"] == "custom-config"
+            assert os.environ["OPENCODE_CONFIG_CONTENT"] == "custom-content"
+            print("startup warning")
+            print("opencode v2.4.6")
+        """)
+        for binary in (mock, self.path("missing-opencode")):
+            with self.subTest(binary=binary):
+                proc = self.run_argv("opencode", binary, ["--doctor", "--ignore-user-config"], env_extra={
+                    "OPENCODE": "1", "OPENCODE_SESSION_ID": "parent-session",
+                    "OPENCODE_CONFIG": "custom-config", "OPENCODE_CONFIG_CONTENT": "custom-content",
+                })
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("OpenCode · 已启用 · include_user_config: 保留", proc.stdout)
+                self.assertIn("OPENCODE, OPENCODE_SESSION_ID", proc.stdout)
+                self.assertNotIn("parent-session", proc.stdout)
+                if binary == mock:
+                    self.assertIn("· v2.4.6", proc.stdout)
+                else:
+                    self.assertIn("请安装 OpenCode CLI", proc.stdout)
+                    self.assertIn("AGENT_WORKER_OPENCODE_BIN", proc.stdout)
 
     # ------------------------------------------------------------------ minimax
 
@@ -2583,6 +2824,21 @@ class RunnerUnitTests(unittest.TestCase):
                 path.touch()
                 self.assertEqual(pathlib.Path(worker.resolve_bin("devin")), path)
                 path.unlink()
+
+    @unittest.skipUnless(os.name == "nt", "Windows OpenCode installation paths")
+    def test_windows_opencode_cli_bin_fallbacks(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
+            "USERPROFILE": temp, "PATH": "", "AGENT_WORKER_OPENCODE_BIN": "", "CLI_WORKER_OPENCODE_BIN": "",
+        }):
+            for install, name in ((".opencode", "opencode.exe"), (".opencode", "opencode.cmd"),
+                                  (".bun", "opencode.exe")):
+                with self.subTest(install=install, name=name):
+                    path = pathlib.Path(temp) / install / "bin" / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                    self.assertEqual(pathlib.Path(worker.resolve_bin("opencode")), path)
+                    path.unlink()
 
     @unittest.skipIf(os.name == "nt", "POSIX executable mode bits")
     def test_backend_lookup_prefers_executable_path_and_fallback_over_non_executable(self):

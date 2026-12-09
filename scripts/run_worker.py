@@ -74,13 +74,20 @@ TIMELINE_RAIL = "      │"
 TOKEN_RE = re.compile(r"[A-Za-z0-9_./:@+-]+| +|[^A-Za-z0-9_./:@+-]")
 WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 
-BACKENDS = ("codex", "claude", "qoder", "kimi", "devin", "minimax", "pi")
-TITLES = {"codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin", "minimax": "MiniMax", "pi": "Pi"}
-BIN_NAMES = {"codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin", "minimax": "mcode", "pi": "pi"}
+BACKENDS = ("codex", "claude", "qoder", "kimi", "devin", "minimax", "pi", "opencode")
+TITLES = {
+    "codex": "Codex", "claude": "Claude", "qoder": "Qoder", "kimi": "Kimi", "devin": "Devin",
+    "minimax": "MiniMax", "pi": "Pi", "opencode": "OpenCode",
+}
+BIN_NAMES = {
+    "codex": "codex", "claude": "claude", "qoder": "qodercli", "kimi": "kimi", "devin": "devin",
+    "minimax": "mcode", "pi": "pi", "opencode": "opencode",
+}
 NESTED_HOST_ENV = {
     "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
     "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
     "pi": ("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"),
+    "opencode": ("OPENCODE", "OPENCODE_SESSION_ID"),
 }
 WINDOWS = os.name == "nt"
 FALLBACK_BINS = {
@@ -94,6 +101,10 @@ FALLBACK_BINS = {
     ],
     "minimax": ["~/.npm-global/bin/mcode", "~/.local/bin/mcode", "~/.minimax/bin/mcode"],
     "pi": ["~/.bun/bin/pi", "~/.npm-global/bin/pi", "~/.local/bin/pi"],
+    "opencode": [
+        "/opt/homebrew/bin/opencode", "~/.opencode/bin/opencode", "~/.local/bin/opencode",
+        "~/.bun/bin/opencode", "~/.npm-global/bin/opencode",
+    ],
 }
 if WINDOWS:
     for backend, candidates in FALLBACK_BINS.items():
@@ -112,6 +123,11 @@ if WINDOWS:
         rf"%USERPROFILE%\.minimax\bin\mcode.{ext}" for ext in ("exe", "cmd")
     ]
     FALLBACK_BINS["pi"].insert(0, r"%USERPROFILE%\.bun\bin\pi.exe")
+    FALLBACK_BINS["opencode"][:0] = [
+        r"%USERPROFILE%\.opencode\bin\opencode.exe",
+        r"%USERPROFILE%\.opencode\bin\opencode.cmd",
+        r"%USERPROFILE%\.bun\bin\opencode.exe",
+    ]
 
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "WriteFile")
 BASH_TOOLS = ("Bash", "Shell")
@@ -127,6 +143,7 @@ THINK_INTERVAL = 12.0
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
 ISOLATED_BACKENDS = ("codex", "claude", "qoder")
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+OPENCODE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AUTH_CONNECTION_RE = re.compile(
     r"\b(?:http(?:/\d(?:\.\d)?)?(?: (?:status|error))?|api error|status(?: code)?)[:= ]+(?:401|403)\b"
     r"|\b(?:401 Unauthorized|403 Forbidden|authentication[ _](?:failed|required|error)|not logged in)\b"
@@ -793,7 +810,7 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
         return args.model or "swe-2-1-high", ""
     if backend == "minimax":
         return args.model or "", args.effort or ("high" if is_review else "medium")
-    if backend == "pi":
+    if backend in ("pi", "opencode"):
         return args.model or "", args.effort or ""
     return args.model or "", ""
 
@@ -1774,12 +1791,12 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     return rc, st["steps"], ""
 
 
-MINIMAX_EDIT_TOOLS = frozenset({
+LOWERCASE_EDIT_TOOLS = frozenset({
     "edit", "write", "multi_edit", "multiedit", "notebook_edit",
     "str_replace", "strreplacefile", "write_file", "writefile", "create_file", "patch", "apply_patch",
 })
-MINIMAX_BASH_TOOLS = frozenset({"bash", "shell", "exec", "command"})
-MINIMAX_TASK_TOOLS = frozenset({"task", "agent", "subagent", "dispatch"})
+LOWERCASE_BASH_TOOLS = frozenset({"bash", "shell", "exec", "command"})
+LOWERCASE_TASK_TOOLS = frozenset({"task", "agent", "subagent", "dispatch"})
 
 
 def _minimax_exit_code(tc: dict):
@@ -1895,7 +1912,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     st["steps"] += 1
 
                 if tid and tid not in st["announced_tools"] and tinp:
-                    if tname in MINIMAX_EDIT_TOOLS:
+                    if tname in LOWERCASE_EDIT_TOOLS:
                         fp = tinp.get("file_path") or tinp.get("path") or ""
                         if fp:
                             st["announced_tools"].add(tid)
@@ -1903,7 +1920,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                             if rp != st["last_files_sig"]:
                                 ui.sub("✏️", rp)
                                 st["last_files_sig"] = rp
-                    elif tname in MINIMAX_BASH_TOOLS:
+                    elif tname in LOWERCASE_BASH_TOOLS:
                         cstr = tinp.get("command", "")
                         if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
                             st["announced_tools"].add(tid)
@@ -1911,7 +1928,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                             if (time.monotonic() - st["last_test_announce"]) >= 15.0:
                                 ui.sub("🧪", "运行测试/检查中…")
                                 st["last_test_announce"] = time.monotonic()
-                    elif tname in MINIMAX_TASK_TOOLS:
+                    elif tname in LOWERCASE_TASK_TOOLS:
                         st["announced_tools"].add(tid)
                         desc = tinp.get("description") or tinp.get("agent") or tinp.get("subagent_type") or "subagent"
                         ui.sub("🤝", f"子代理: {desc}")
@@ -2227,6 +2244,183 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         rc = rc or 1
     rc = write_report(ctx, final_text, rc, ui)
     return rc, st["steps"], fmt_cost(total_cost, None)
+
+
+def _opencode_edit_paths(args: dict) -> list[str]:
+    paths = []
+    for key, value in args.items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        key = key.casefold().replace("_", "")
+        if key in ("path", "filepath"):
+            paths.append(value)
+        elif key in ("patch", "patchtext", "diff"):
+            paths.extend(re.findall(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to): (.+)$", value, re.MULTILINE))
+            for path in re.findall(r"^(?:---|\+\+\+) ([^\t\r\n]+)", value, re.MULTILINE):
+                if path != "/dev/null":
+                    paths.append(path[2:] if path.startswith(("a/", "b/")) else path)
+    return list(dict.fromkeys(path.rstrip("\r") for path in paths))
+
+
+def _opencode_test_exit(state: dict) -> int | None:
+    metadata = state.get("metadata")
+    tool_metadata = metadata.get("metadata") if isinstance(metadata, dict) else None
+    for block in (tool_metadata, metadata, state.get("output"), state):
+        if isinstance(block, dict):
+            for key in ("exit", "exitCode", "exit_code"):
+                if type(block.get(key)) is int:
+                    return block[key]
+    return None
+
+
+def _opencode_error_text(ev: dict) -> str:
+    error = ev.get("error")
+    if isinstance(error, dict):
+        data = error.get("data")
+        return str(error.get("message") or (data.get("message") if isinstance(data, dict) else "")
+                   or ev.get("message") or json.dumps(error, ensure_ascii=False))
+    return str(error or ev.get("message") or "unknown error")
+
+
+def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
+    a = ctx.a
+    cmd = [resolve_bin("opencode", cwd=ctx.repo), "run", "--standalone", "--format", "json", "--auto"]
+    if a.thinking != "off":
+        cmd.append("--thinking")
+    if ctx.model:
+        model = f"{ctx.model}#{ctx.effort}" if ctx.effort else ctx.model
+        cmd.extend(["--model", model])
+    if a.resume is not None or a.fork is not None:
+        cmd.extend(["--session", a.resume if a.resume is not None else a.fork])
+        if a.fork is not None:
+            cmd.append("--fork")
+    if a.ephemeral:
+        cmd.append("--archived")
+
+    instructions = worker_instructions(ctx)
+    if ctx.is_review:
+        cmd.extend(["--agent", "plan"])
+        instructions += (" 禁止写入计划文件，也禁止通过 shell 或其他工具修改文件。" if ctx.uses_cjk else
+                         " Do not write plan files or use shell commands or other tools to modify files.")
+    elif a.resume is not None or a.fork is not None:
+        cmd.extend(["--agent", "build"])
+
+    steps = 0
+    total_cost = 0.0
+    session_id = ""
+    failed = False
+    stop_reason = ""
+    message_id = None
+    pending_text = []
+    seen_tools = set()
+    announced_tools = set()
+    active_tests = set()
+
+    def flush_progress() -> None:
+        note = clean_progress_text("\n\n".join(pending_text))
+        pending_text.clear()
+        if note:
+            ui.note(note)
+
+    def handle_event(ev: dict) -> None:
+        nonlocal steps, total_cost, session_id, failed, stop_reason, message_id
+        etype = ev.get("type")
+        sid = ev.get("sessionID")
+        if isinstance(sid, str) and sid.strip():
+            if (a.resume and sid != a.resume) or (session_id and sid != session_id):
+                return
+            if not session_id and sid != a.fork:
+                session_id = sid
+                if not a.ephemeral:
+                    ctx.record_session(sid)
+            if sid != session_id and etype != "error":
+                return
+        if etype == "error":
+            detail = _opencode_error_text(ev)
+            # Keep an auth error actionable even if the CLI emits a second error.
+            auth_error = ctx.auth_or_connection_error
+            ctx.record_status(detail, error=True)
+            ctx.auth_or_connection_error |= auth_error
+            ui.status("⚠️", f"OpenCode 错误: {detail[:160]}")
+            failed = True
+            return
+
+        part = ev.get("part")
+        if not isinstance(part, dict):
+            return
+        part_message = part.get("messageID")
+        # The CLI can replay missing parts from earlier messages after the final stop.
+        current = not (message_id and part_message and message_id != part_message)
+        if etype == "step_start":
+            flush_progress()
+            message_id = part_message
+            stop_reason = ""
+        elif etype == "step_finish":
+            amount = part.get("cost")
+            if type(amount) in (int, float) and 0 < amount < math.inf:
+                total_cost += amount
+            if current:
+                stop_reason = part.get("reason")
+                if stop_reason == "tool-calls":
+                    flush_progress()
+        elif etype in ("text", "reasoning"):
+            content = part.get("text")
+            if isinstance(content, str) and content.strip():
+                if etype == "reasoning":
+                    ui.thought(content)
+                elif not current:
+                    ui.note(clean_progress_text(content))
+                else:
+                    pending_text.append(content)
+                    ctx.record_output(content)
+        elif etype == "tool_use":
+            if current:
+                flush_progress()
+            ctx.work_started = True
+            tool_id = part.get("callID") or part.get("id")
+            tool_id = tool_id if isinstance(tool_id, str) else ""
+            if not tool_id or tool_id not in seen_tools:
+                steps += 1
+                if tool_id:
+                    seen_tools.add(tool_id)
+            name = str(part.get("tool") or "").lower()
+            state = parse_tool_args(part.get("state"))
+            args = parse_tool_args(state.get("input"))
+            if tool_id not in announced_tools and args:
+                if tool_id:
+                    announced_tools.add(tool_id)
+                if name in LOWERCASE_EDIT_TOOLS:
+                    for path in _opencode_edit_paths(args):
+                        ui.sub("✏️", short_path(path, ctx.repo))
+                elif name in LOWERCASE_TASK_TOOLS:
+                    desc = args.get("description") or args.get("subagent_type") or state.get("title") or "subagent"
+                    ui.sub("🤖", f"子代理: {desc}")
+                elif name in LOWERCASE_BASH_TOOLS:
+                    command = args.get("command")
+                    if isinstance(command, str) and TEST_BUILD_RE.search(command):
+                        ui.sub("🧪", "运行测试/检查中…")
+                        active_tests.add(tool_id)
+            if tool_id in active_tests and state.get("status") in ("completed", "error"):
+                active_tests.discard(tool_id)
+                exit_code = _opencode_test_exit(state)
+                if exit_code not in (0, None):
+                    ui.sub("⚠️", f"测试未通过 (exit={exit_code})，继续修复…")
+                elif state.get("status") == "error":
+                    ui.sub("⚠️", "测试/检查未通过，继续处理…")
+
+    prompt = f"{instructions}\n\n{ctx.prompt}"
+    with ctx.events_file.open("w", encoding="utf-8") as ev_out:
+        rc = execute(ctx, cmd, cwd=ctx.repo, feed_bytes=prompt.encode("utf-8"),
+                     sink=jsonl_sink(ev_out, handle_event), heartbeat=lambda: ui.heartbeat(a.heartbeat, steps))
+
+    report = "\n\n".join(pending_text) if stop_reason == "stop" else ""
+    if not rc and not failed and not report:
+        detail = "OpenCode 未返回包含正文的完整答复"
+        ctx.record_status(detail, error=True)
+        ui.status("⚠️", detail)
+        failed = True
+    rc = write_report(ctx, report, rc or int(failed), ui)
+    return rc, steps, fmt_cost(total_cost, None)
 
 
 def _resolve_devin_sid(conn: sqlite3.Connection, sid: str) -> str:
@@ -2616,7 +2810,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-o", "--out-file", "--output", default="", help="Override final report path (defaults to <out-dir>/out.md)")
     ap.add_argument("--timeout", type=positive_seconds, metavar="SECONDS", help="Time limit for the worker run")
     ap.add_argument("-m", "--model", default="", help="Model (backend-aware defaults when omitted)")
-    ap.add_argument("-e", "--effort", default="", help="Reasoning effort (backend-aware defaults when omitted)")
+    ap.add_argument("-e", "--effort", help="Reasoning effort (OpenCode requires -m without #variant)")
     ap.add_argument("--tier", default="default", help="Codex service_tier (keep default unless user explicitly asks)")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("-r", "--resume", default=None, metavar="SID", help="Resume an existing session (Pi also accepts a JSONL path)")
@@ -2633,9 +2827,10 @@ def build_parser() -> argparse.ArgumentParser:
     user_config.add_argument("--ignore-user-config", dest="include_user_config", action="store_false",
                              help="Force isolated mode and skip Codex provider detection")
     ap.add_argument("--ephemeral", "--no-session-persistence", dest="ephemeral", action="store_true",
-                    help="Do not persist the session (codex/claude/qoder/pi only; never with --resume/--fork)")
+                    help="No reusable session (codex/claude/qoder/pi/opencode only; never with --resume/--fork)")
     ap.add_argument("--thinking", choices=("auto", "on", "off"), default="auto",
-                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin/minimax/pi): auto (after 12s without 💬), on, or off")
+                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin/minimax/pi/opencode): "
+                         "auto (after 12s without 💬), on, or off")
     ap.add_argument("--heartbeat", type=int, default=40, help="Seconds of silence before printing a heartbeat")
     ap.add_argument("prompt", nargs="?", default="", help="Prompt text (reads UTF-8 stdin if omitted)")
     return ap
@@ -2994,9 +3189,11 @@ def probe_version(path: str, *, backend: str | None = None, cwd=None, timeout=5.
         first_line = version.splitlines()[0][:200] if version else ""
         if proc.returncode:
             return f"版本探测失败 (exit {proc.returncode})" + (f" · {first_line}" if first_line else "")
-        if backend == "pi":
-            match = re.search(r"^v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?[ \t\r]*$", version, re.MULTILINE)
-            return match.group().strip() if match else "未返回版本"
+        if backend in ("pi", "opencode"):
+            prefix = r"(?:opencode[ \t]+)?" if backend == "opencode" else ""
+            match = re.search(rf"^{prefix}(v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?)[ \t\r]*$",
+                              version, re.MULTILINE)
+            return match[1] if match else "未返回版本"
         return first_line or "未返回版本"
     finally:
         try:
@@ -3032,7 +3229,7 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
         nested_keys = nested_host_env_keys(backend)
         if nested_keys:
             print(f"  嵌套宿主变量: 已检测到 {', '.join(nested_keys)}（启动时将自动清理）")
-        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax", "pi") else None
+        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax", "pi", "opencode") else None
         try:
             path = resolve_bin(backend, cwd=cwd)
         except _BackendNotFound:
@@ -3053,9 +3250,9 @@ def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
             and ctx.backend in ISOLATED_BACKENDS and (ctx.is_review or not has_progress)
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return "当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试"
-    if (ctx.backend == "pi" and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
+    if (ctx.backend in ("pi", "opencode") and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
-        return "检查 Pi 所选模型的提供商认证和连接后再继续"
+        return f"检查 {ctx.title} 所选模型的提供商认证和连接后再继续"
     if not ctx.is_review and has_progress:
         action = "先检查工作区改动和失败原因"
         if ctx.sid and not ctx.a.ephemeral:
@@ -3188,6 +3385,13 @@ def main() -> int:
         ap.error("--ephemeral cannot be combined with --resume or --fork")
     if args.backend == "pi" and args.effort and args.effort not in PI_EFFORTS:
         ap.error(f"pi backend --effort must be one of: {', '.join(PI_EFFORTS)}")
+    if args.backend == "opencode" and args.effort is not None:
+        if args.effort not in OPENCODE_EFFORTS:
+            ap.error(f"opencode backend --effort must be one of: {', '.join(OPENCODE_EFFORTS)}")
+        if not args.model.strip():
+            ap.error("opencode backend --effort requires --model")
+        if "#" in args.model:
+            ap.error("opencode backend --effort cannot be combined with a #variant in --model")
 
     is_review = bool(args.review or fixed_review_target)
 
@@ -3270,6 +3474,8 @@ def main() -> int:
             rc, steps, cost = run_minimax(ctx, ui)
         elif ctx.backend == "pi":
             rc, steps, cost = run_pi(ctx, ui)
+        elif ctx.backend == "opencode":
+            rc, steps, cost = run_opencode(ctx, ui)
         else:
             rc, steps, cost = run_devin(ctx, ui)
     except _BackendNotFound as exc:

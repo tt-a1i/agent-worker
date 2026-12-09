@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, `minimax`, and `pi` CLIs as disciplined background workers and cross-model reviewers.**
+**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, `minimax`, `pi`, and `opencode` CLIs as disciplined background workers and cross-model reviewers.**
 
 *One unified runner · Glanceable live progress · Zero context bloat · Clean process-group teardown · Zero dependencies*
 
@@ -59,7 +59,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 
 ## Features
 
-- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all seven backends.
+- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all eight backends.
 - **Live progress**: raw streaming events are translated into `💬` commentary, `✏️` file edits, `🧪` test cues, `🤝` subagents, and 40-second heartbeats instead of noisy raw logs.
 - **Clean context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin and MiniMax do not support fork; Kimi resolves the forked session ID automatically).
@@ -80,6 +80,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
   - `devin` (the CLI bundled with the Devin desktop app)
   - `mcode` (MiniMax Code CLI)
   - `pi` (Pi Coding Agent, verified with v1.8.0)
+  - `opencode` (OpenCode CLI, verified with v2.4.6. Set `AGENT_WORKER_OPENCODE_BIN` to specify its path.)
 - The runner searches `PATH` and common install locations, including npm batch shims on Windows. You can also set a backend-specific environment variable to point to the executable.
 
 ## Quick start
@@ -111,6 +112,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
 | `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`) |
 | `pi` | Pi chooses the model and thinking level when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/id[:thinking]` and `-e` |
+| `opencode` | OpenCode chooses the model and variant when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/model[#variant]` |
 
 Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the user explicitly asks for it.
 
@@ -125,10 +127,13 @@ Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the use
 | `devin` | ❌ | ❌ | ❌ user config retained | ❌ |
 | `minimax` | ❌ | ❌ | ❌ user config retained | ❌ |
 | `pi` | ✅ `--no-session` | ✅ resolves the new session ID | ❌ user config retained | ❌ |
+| `opencode` | ✅ `--archived` (retained) | ✅ records the new `sessionID` | ❌ user config retained | ❌ |
 
 For Pi, `-e` maps to the CLI's `--thinking` and accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The runner's `--thinking <auto|on|off>` controls the reasoning preview. Pi accepts a session ID or JSONL path for `--resume` and `--fork`. To resume by path, use a file with a valid session header whose working directory matches `-C`. Use `--fork` to bring a session into another checkout. Resuming or forking without `--review` restores Pi's read, write, edit, and shell tools.
 
-`--ephemeral` is available on backends that can disable session persistence and is mutually exclusive with `--resume` and `--fork`. Kimi, Devin, and MiniMax reject it at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
+For OpenCode, `-m provider/model -e <effort>` becomes `--model provider/model#<effort>`. The `-e` flag accepts `low`, `medium`, `high`, `xhigh`, and `max` and requires an explicit `-m` without a `#variant`. The runner sends the prompt over stdin, uses `--auto` to approve permissions that OpenCode does not explicitly deny, and requests reasoning events unless `--thinking off` is set.
+
+`--ephemeral` is mutually exclusive with `--resume` and `--fork` and skips writing `sid`. OpenCode stores the session in archived form and hides it from default session lists. Kimi, Devin, and MiniMax reject this flag at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
 
 Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to keep project and local settings while disabling unconfigured MCP servers.
 
@@ -152,7 +157,9 @@ Use `--review` for parallel multi-model reviews, plan critique, or a read-only f
 
 Pi reviews skip startup package installs. The runner stops before launching Pi if it would migrate `.pi/commands`, create a settings lock next to `.pi/settings.json` in the checkout, or use an agent configuration directory inside the checkout. If the session directory is inside the checkout, use `--ephemeral` for a one-off review or configure external session storage to keep the review resumable.
 
-Pi succeeds only after a normal stop with non-blank final text. Empty or reasoning-only answers produce a failure summary.
+Pi and OpenCode succeed only after a normal stop with non-blank final text. Empty or reasoning-only answers produce a failure summary.
+
+OpenCode reviews use `--agent plan` and a prompt that forbids writing plan files or modifying files via shell commands or other tools. They retain user configuration and use `--auto` to approve permissions that are not explicitly denied; the prompt does not guarantee read-only behavior. Use an OS sandbox for filesystem-level read-only enforcement.
 
 ```bash
 # Codex native diff review
@@ -165,6 +172,8 @@ EOF
 ```
 
 ### Resume and fork
+
+OpenCode selects `build` for `--resume <sid>` and `--fork <sid>` so a session can make changes after a `plan` review. The runner accepts only one of `--review`, `--resume`, and `--fork`. A fork records the `sessionID` emitted by the new session. New write tasks use OpenCode's configured default agent. If a valid session ID does not exist, OpenCode starts an empty session on resume and returns an error on fork.
 
 After plan review or parallel reviews, you can continue the session whose findings you accepted. If its output directory contains `sid` and the context is still lean, use the same backend and checkout to reduce repeated code reads. Omit `--review` and explicitly lift the earlier restriction in the new prompt. A custom Codex review keeps tool reads in that session. Native Codex diff review uses a separate reviewer and returns its findings to the parent session.
 
@@ -213,7 +222,7 @@ Version probes and tasks use the same child environment rules. The runner remove
 | `AGENT_WORKER_<BACKEND>_BIN` | Override the backend executable path, e.g. `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | Override the Devin session database path (default `~/.local/share/devin/cli/sessions.db`) |
 
-For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi, Devin, MiniMax, and Pi always keep user configuration. Pi preserves `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and clears the session and model variables supplied by a parent Pi session.
+For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi, Devin, MiniMax, Pi, and OpenCode always keep user configuration. Pi preserves `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and clears the session and model variables supplied by a parent Pi session.
 
 When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). The `[profiles.<name>]` table selected by top-level `profile` can override the top-level `model_provider` and `openai_base_url`. The runner keeps user configuration and adds a timeline notice if the effective provider differs from `openai`, `openai_base_url` is nonempty, or `[model_providers.openai]` overrides settings such as `base_url` or `env_key`. The runner still explicitly sets reasoning effort, service tier, and a concise reasoning summary.
 
