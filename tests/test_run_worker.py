@@ -29,6 +29,15 @@ _argv = os.environ.get("MOCK_ARGV")
 if _argv:
     with open(_argv, "w", encoding="utf-8") as _fh:
         _fh.write(json.dumps(sys.argv[1:]))
+_system_prompt = os.environ.get("MOCK_SYSTEM_PROMPT_COPY")
+if _system_prompt:
+    _content = ""
+    if "--append-system-prompt-file" in sys.argv:
+        _filename = sys.argv[sys.argv.index("--append-system-prompt-file") + 1]
+        with open(_filename, encoding="utf-8") as _fh:
+            _content = _fh.read()
+    with open(_system_prompt, "w", encoding="utf-8") as _fh:
+        _fh.write(_content)
 """
 
 DEVIN_SCHEMA = """
@@ -327,6 +336,7 @@ class WorkerTests(unittest.TestCase):
             with self.subTest(backend=backend):
                 prompt_file = self.path("received-prompt")
                 argv_file = self.path("received-argv")
+                system_prompt_file = self.path("received-system-prompt")
                 db_path = self.init_devin_db() if backend == "devin" else self.dir / "unused.db"
                 mock = self.write_mock(backend, f"""
                     backend = {backend!r}
@@ -369,6 +379,7 @@ class WorkerTests(unittest.TestCase):
                 """)
                 env = {
                     "MOCK_PROMPT_COPY": str(prompt_file), "MOCK_ARGV": str(argv_file),
+                    "MOCK_SYSTEM_PROMPT_COPY": str(system_prompt_file),
                     "AGENT_WORKER_DEVIN_DB": str(db_path),
                 }
                 proc, outdir = self.run_cli(backend, mock, "--review", prompt="please review", env_extra=env)
@@ -377,13 +388,14 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(sid, "review-sid")
                 prompt = prompt_file.read_text(encoding="utf-8")
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                command_text = " ".join(argv) + system_prompt_file.read_text(encoding="utf-8")
                 for text in ("please review", review_hint_en, "Do not create, modify, or delete", "snapshots, or temporary artifacts"):
                     self.assertIn(text, prompt)
-                self.assertNotIn(write_boundary_en, prompt + " ".join(argv))
-                self.assertNotIn(write_boundary_zh, prompt + " ".join(argv))
+                self.assertNotIn(write_boundary_en, prompt + command_text)
+                self.assertNotIn(write_boundary_zh, prompt + command_text)
                 if backend in ("claude", "qoder", "minimax"):
                     self.assertNotIn(progress_hint_en, prompt)
-                    self.assertEqual(sum(arg.count(progress_hint_en) for arg in argv), 1)
+                    self.assertEqual(command_text.count(progress_hint_en), 1)
                 if backend == "kimi":
                     self.assertEqual(prompt.count(progress_hint_en), 1)
 
@@ -393,9 +405,10 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(self.read(resumed, "sid").strip(), sid)
                 prompt = prompt_file.read_text(encoding="utf-8")
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                command_text = " ".join(argv) + system_prompt_file.read_text(encoding="utf-8")
                 self.assertIn(fix, prompt)
-                self.assertNotIn(review_hint_en, prompt + " ".join(argv))
-                self.assertIn(write_boundary_zh, prompt + " ".join(argv))
+                self.assertNotIn(review_hint_en, prompt + command_text)
+                self.assertIn(write_boundary_zh, prompt + command_text)
                 if backend == "codex":
                     self.assertIn("resume", argv)
                     self.assertNotIn("review", argv)
@@ -407,12 +420,13 @@ class WorkerTests(unittest.TestCase):
                     self.assertEqual(argv[argv.index(flag) + 1], sid)
                 if backend in ("claude", "qoder", "minimax"):
                     self.assertNotIn(progress_hint_zh, prompt)
-                    self.assertEqual(sum(arg.count(progress_hint_zh) for arg in argv), 1)
+                    self.assertEqual(command_text.count(progress_hint_zh), 1)
 
     def test_initial_write_and_review_match_prompt_language(self):
         for backend in ("codex", "qoder", "kimi", "minimax"):
             argv_file = self.dir / f"init-argv-{backend}.json"
             prompt_file = self.dir / f"init-prompt-{backend}.txt"
+            system_prompt_file = self.dir / f"init-system-prompt-{backend}.txt"
             mock = self.write_mock(backend, f"""
                 backend = {backend!r}
                 argv = sys.argv[1:]
@@ -435,23 +449,30 @@ class WorkerTests(unittest.TestCase):
                 else:
                     print(json.dumps({{"type": "result", "session_id": "q1", "result": "ok"}}))
             """)
-            env = {"MOCK_ARGV": str(argv_file), "MOCK_PROMPT_COPY": str(prompt_file)}
+            env = {"MOCK_ARGV": str(argv_file), "MOCK_PROMPT_COPY": str(prompt_file),
+                   "MOCK_SYSTEM_PROMPT_COPY": str(system_prompt_file)}
+
+            def combined_prompt():
+                return " ".join((prompt_file.read_text(encoding="utf-8"),
+                                 " ".join(json.loads(argv_file.read_text(encoding="utf-8"))),
+                                 system_prompt_file.read_text(encoding="utf-8")))
+
             # Initial English write run gets English guardrails, no Chinese instructions.
             proc, _ = self.run_cli(backend, mock, prompt="fix the parser bug", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            combined = combined_prompt()
             self.assertIn("do not run git commit or git push", combined)
             self.assertNotIn("不要执行 git commit 或 git push", combined)
             # Initial Chinese write run gets Chinese guardrails.
             proc, _ = self.run_cli(backend, mock, prompt="修复解析器问题", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            combined = combined_prompt()
             self.assertIn("不要执行 git commit 或 git push", combined)
             self.assertNotIn("do not run git commit or git push", combined)
             # Chinese read-only review gets Chinese review notice and no write boundaries.
             proc, _ = self.run_cli(backend, mock, "--review", prompt="请审查这个改动", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            combined = combined_prompt()
             self.assertIn("这是只读审查。", combined)
             self.assertNotIn("不要执行 git commit 或 git push", combined)
 
@@ -1806,7 +1827,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("💬 先检查测试并修改目标文件。", proc.stdout)
         self.assertIn("🧪 运行测试/检查中...", proc.stdout)
         self.assertIn("⚠️ 测试未通过 (exit=1)，继续修复...", proc.stdout)
-        self.assertIn("✏️ src/app.py", proc.stdout)
+        self.assertIn(f"✏️ {pathlib.Path('src/app.py')}", proc.stdout)
         self.assertIn("🤝 子代理: check edge cases", proc.stdout)
         self.assertIn("4 步", proc.stdout)
         self.assertEqual(list(outdir.glob(".out.stage.*")), [])
