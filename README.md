@@ -6,7 +6,7 @@
 
 **让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `kimi` / `devin` / `minimax` / `pi` / `opencode` 作为受控后台 Worker 与交叉审查员。**
 
-*统一 CLI 入口 · 实时可读进度流 · 上下文零污染 · 进程组级干净回收 · 零第三方依赖*
+*统一 CLI 入口 · 实时可读进度流 · 原始日志隔离、宿主上下文精简 · 进程组级干净回收 · 零第三方依赖*
 
 <p>
   <a href="https://github.com/tt-a1i/agent-worker/actions/workflows/ci.yml"><img src="https://github.com/tt-a1i/agent-worker/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -59,7 +59,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 
 - **统一入口**：`scripts/run_worker.py <backend> ...`，八个后端共享同一套参数与输出约定。
 - **实时进度**：把后端原始流式事件翻译成 `💬` 说明、`✏️` 文件改动、`🧪` 测试线索、`🤝` 子代理和 40 秒心跳，避免刷屏的原始日志。
-- **干净上下文**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
+- **原始日志隔离、宿主上下文精简**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
 - **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin / MiniMax 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
 - **隔离运行（部分后端）**。`codex`、`claude` 和 `qoder` 默认跳过用户全局配置并保留登录态。Codex 检测到自定义 provider 或中转地址时会自动保留用户配置。
 - **进程树清理**：macOS 和 Linux 使用 POSIX 进程组，Windows 必须成功将进程加入 Job Object 才会启动。取消后最多等待 5 秒，收到第二次信号时会立即强制退出。
@@ -97,6 +97,8 @@ EOF
 py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失败用例，修复后运行受影响的测试。'
 ```
 
+启动摘要显示运行目录的绝对路径和显式设置的硬时限。默认每 40 秒没有终端进度时，心跳会显示测试时长、最近事件时间或后端沉默时长。Devin 未确认会话时会提示工具进度暂不可用。沉默不会触发自动终止。
+
 在 Bash 和 PowerShell 中都可以省略 `-d`，运行器会在系统临时目录下创建新目录，并在成功摘要中打印完整的报告路径。传入 `-d` 可指定日志和会话信息的保存目录。
 
 ## 后端与默认模型
@@ -108,7 +110,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | `qoder` | `Step-5`（`-e medium`） | `Step-5`（`-e high`，重型/高风险任务可显式 `-m MiniMax-M4`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
-| `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`；`xhigh` 耗时长，多路并发启动遇 0 步 `exit 4` SQLite 锁可直接重试） |
+| `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`；`xhigh` 耗时长，并发启动时若符合下文的 SQLite 锁条件，运行器会自动重试一次） |
 | `pi` | 省略 `-m` 和 `-e` 时，由 Pi 选择模型和推理力度 | 沿用日常默认值，可用 `-m provider/id[:thinking]` 和 `-e` 覆盖 |
 | `opencode` | 省略 `-m` 和 `-e` 时，由 OpenCode 选择模型和 variant | 沿用日常默认值，可用 `-m provider/model[#variant]` 覆盖 |
 
@@ -212,6 +214,10 @@ EOF
 
 运行器在收尾时写入 `result.json`。参数校验失败或 `--doctor` 不生成运行记录。文件包含 `backend`、`mode`（`exec`、`review`、`resume`、`fork`）、`effort`、`review_protection`（非评审时为 `null`）、`status`（`success`、`failed`、`timeout`、`canceled`）、`exit_code`、`failure_kind`、`steps`、`elapsed_seconds`、`work_started`、`session_confirmed`、`report_complete` 和 `report_source`。例如 Devin 的来源为 `sqlite` 或 `stdout`，缺少最终答复时可通过 `failure_kind=missing_report` 识别。判断超时请看 `status`，后端自身也可能返回 `124`。
 
+MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误、尚未工作且未确认会话时，随机等待 0.5–1.5 秒后重试一次。取消、超时或续跑均不重试。`result.json` 的 `startup_busy` 和 `startup_retried` 分别标记启动锁和实际重试，两次尝试共用日志和硬时限。
+
+终端进度和 `failure.md` 会遮盖常见凭证格式，原始日志和报告仍可能包含敏感信息。超时摘要会注明最后有效进展距终止的时间。长任务中断后先核对工作区与最后输出，再省略 `--timeout`，用精简交接启动新会话。
+
 运行结束后会删除临时提示词文件。macOS 和 Linux 将文件保存在输出目录中，权限为 `0600`。Windows 将文件保存在用户临时目录下的独立目录中。
 
 隔离模式若遇到认证、连接或 provider 错误，受沙箱保护的评审或尚未开始工作且未确认会话的任务可以直接加 `--include-user-config` 重试。写任务和 `prompt` 评审已有进度（包括已启动但未完成的工具调用）或已确认会话时，先读 `failure.md` 并检查工作区。重新评审时保留 `--review`，直接 `--resume` 会进入可写模式。
@@ -244,13 +250,15 @@ python3 -m unittest discover -s tests -v
 python3 -m py_compile scripts/run_worker.py
 ```
 
-测试使用临时 mock 可执行文件与临时 SQLite 数据库，不会调用真实模型。
+测试使用临时 mock 可执行文件与临时 SQLite 数据库，不会调用真实模型。CI 在 Linux、macOS 和 Windows 上分别测试 Python 3.10 和 3.13，最低支持版本 3.9 不在当前矩阵内。
 
 ## 目录结构
 
 ```text
 agent-worker/
 ├── SKILL.md                 # 技能说明（供主机 Agent 阅读）
+├── references/
+│   └── backends.md          # 后端参数、会话与恢复细节
 ├── assets/
 │   └── cover.png            # README 封面（来自 LiuShengyu-Tech/chatgpt-desktop-mcp，MIT）
 ├── scripts/

@@ -6,7 +6,7 @@
 
 **Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, `minimax`, `pi`, and `opencode` CLIs as disciplined background workers and cross-model reviewers.**
 
-*One unified runner · Glanceable live progress · Zero context bloat · Clean process-group teardown · Zero dependencies*
+*One unified runner · Glanceable live progress · Isolated raw logs and concise host context · Clean process-group teardown · Zero dependencies*
 
 <p>
   <a href="https://github.com/tt-a1i/agent-worker/actions/workflows/ci.yml"><img src="https://github.com/tt-a1i/agent-worker/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
@@ -61,7 +61,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 
 - **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all eight backends.
 - **Live progress**: raw streaming events are translated into `💬` commentary, `✏️` file edits, `🧪` test cues, `🤝` subagents, and 40-second heartbeats instead of noisy raw logs.
-- **Clean context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
+- **Isolated raw logs and concise host context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin and MiniMax do not support fork; Kimi resolves the forked session ID automatically).
 - **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
 - **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
@@ -99,6 +99,8 @@ In PowerShell, use the Windows Python launcher and pass the prompt as a string.
 py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' 'Reproduce the failing test, fix it, and run the affected tests.'
 ```
 
+Startup shows the absolute run directory and any explicit hard deadline. After 40 seconds without visible progress, heartbeats report test duration, recent events or how long the backend has been quiet. Devin reports when tool progress is unavailable pending session confirmation. Silence never terminates a run.
+
 Omit `-d` in either shell to use a new directory in the system temp folder. Open the exact report path printed in the success summary. Use `-d` to choose where the runner saves logs and session information.
 
 ## Backends and default models
@@ -110,7 +112,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | `qoder` | `Step-5` (`-e medium`) | `Step-5` (`-e high`; pass `-m MiniMax-M4` for heavy/high-stakes tasks) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
-| `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and concurrent launches hitting a 0-step `exit 4` SQLite lock can be retried immediately) |
+| `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and the runner retries eligible SQLite startup locks once) |
 | `pi` | Pi chooses the model and thinking level when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/id[:thinking]` and `-e` |
 | `opencode` | OpenCode chooses the model and variant when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/model[#variant]` |
 
@@ -214,6 +216,10 @@ All eight backends require a normal exit, no unresolved structured errors, and a
 
 The runner writes `result.json` at finalization. Argument errors and `--doctor` do not create run records. The file contains `backend`, `mode` (`exec`, `review`, `resume`, `fork`), `effort`, `review_protection` (`null` outside reviews), `status` (`success`, `failed`, `timeout`, `canceled`), `exit_code`, `failure_kind`, `steps`, `elapsed_seconds`, `work_started`, `session_confirmed`, `report_complete`, and `report_source`. Devin reports come from `sqlite` or `stdout`. Check for `failure_kind=missing_report` when a final answer is absent. Use `status` to detect timeouts because a backend can also exit with `124` on its own.
 
+MiniMax retries once after a random 0.5–1.5 second delay only for exit 4 with a clear SQLite lock during startup, before work or session confirmation. Cancellation, timeout and resume disable retry. The `startup_busy` and `startup_retried` flags in `result.json` distinguish lock detection from retry. Attempts share logs and the hard deadline.
+
+Terminal progress and `failure.md` mask common credential formats. Raw logs and reports may contain sensitive data. Timeout summaries include the time since the last meaningful progress. After a long timeout, check the checkout and last output, then start a fresh session with a concise handoff and omit `--timeout`.
+
 The runner removes temporary prompt files when the run ends. On macOS and Linux it stores them in the output directory with mode `0600`. On Windows it stores them in a separate directory under the user's temp directory.
 
 After an isolated auth, connection, or provider failure, retry directly with `--include-user-config` for a sandboxed review or a task with no work started and no confirmed session. For write tasks and `prompt` reviews with progress (even an unfinished tool call) or a confirmed session, read `failure.md` and inspect the checkout first. Keep `--review` when retrying a review. A plain `--resume` switches to write mode.
@@ -246,13 +252,15 @@ python3 -m unittest discover -s tests -v
 python3 -m py_compile scripts/run_worker.py
 ```
 
-Tests use temporary mock executables and a temporary SQLite database; no real model is called.
+Tests use temporary mock executables and a temporary SQLite database; no real model is called. CI covers Python 3.10 and 3.13 on Linux, macOS and Windows. The supported minimum of 3.9 is outside the current matrix.
 
 ## Layout
 
 ```text
 agent-worker/
 ├── SKILL.md                 # Skill instructions for host agents
+├── references/
+│   └── backends.md          # Backend options, sessions and recovery
 ├── assets/
 │   └── cover.png            # README cover (from LiuShengyu-Tech/chatgpt-desktop-mcp, MIT)
 ├── scripts/

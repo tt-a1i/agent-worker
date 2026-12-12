@@ -198,8 +198,9 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(info["review_protection"])
         self.assertTrue(info["session_confirmed"])
         self.assertNotIn("th-123", self.read(outdir, "result.json"))
-        header, top, first, sub, bottom, summary, report = proc.stdout.splitlines()
+        header, directory, top, first, sub, bottom, summary, report = proc.stdout.splitlines()
         self.assertEqual(header, "🚀 Codex · default (medium) · repo")
+        self.assertEqual(directory, f"运行目录: {outdir}")
         self.assertEqual(top, "─" * 50)
         self.assertRegex(first, r"^[0-9]{2}:[0-9]{2} │ 🧪 运行测试/检查中\.\.\.$")
         self.assertEqual(sub, "      │ ✏️ a.py")
@@ -211,6 +212,70 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("model_reasoning_effort=medium", argv)
         self.assertIn("service_tier=default", argv)
         self.assertEqual(list(outdir.glob(".out.stage.*")), [])
+
+    def test_startup_shows_temp_directory_and_explicit_deadline(self):
+        mock = self.write_mock("codex", 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))')
+        env = {k: str(self.dir) for k in ("TMPDIR", "TEMP", "TMP")}
+        proc = self.run_argv("codex", mock, ["-C", str(self.repo), "--timeout", "60.5", "go"], env_extra=env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        run_dir, = self.dir.glob("worker.codex.*")
+        self.assertIn(f"运行目录: {run_dir} · 硬时限 60.5s", proc.stdout.splitlines()[:2])
+        self.assertTrue((run_dir / "events.jsonl").exists())
+
+    def test_codex_collab_progress_counts_completed_calls_once(self):
+        mock = self.write_mock("codex", """
+            for tool in ("spawn_agent", "send_input", "wait", "close_agent"):
+                item = {"type":"collab_tool_call", "id":tool, "tool":tool, "sender_thread_id":"parent",
+                        "receiver_thread_ids":["child"], "prompt":"private instructions",
+                        "agents_states":{"child":{"status":"running","message":"private progress"}}}
+                for phase in ("started", "updated", "completed", "completed"):
+                    item["status"] = ("failed" if tool == "close_agent" else "completed") if phase == "completed" else "in_progress"
+                    print(json.dumps({"type":"item." + phase,"item":item}))
+            print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"final"}}))
+        """)
+        proc, out = self.run_cli("codex", mock, "-e", "ultra", prompt="go")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(self.read(out, "result.json"))["steps"], 4)
+        for cue in ("委派中", "委派完成", "发送指令", "等待", "关闭失败"):
+            self.assertIn(f"子代理 · {cue}", proc.stdout)
+        self.assertNotIn("private", proc.stdout)
+        self.assertIn("1 个运行中", proc.stdout)
+        self.assertEqual(self.read(out, "out.md"), "final")
+
+    def test_failure_and_progress_redact_before_wrapping_but_preserve_raw_logs(self):
+        mock = self.write_mock("codex", """
+            text = "ghp_example123 Bearer " + "A"*100 + " sk-example-secret OPENAI_API_KEY=example456"
+            print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":text}}))
+            print(json.dumps({"type":"item.started","item":{"type":"web_search"}}))
+            print(json.dumps({"type":"turn.failed","error":{"message":"token: example789"}}))
+            print(json.dumps({"apiKey": "example000"}), file=sys.stderr)
+            print("Authorization: Bearer example999", file=sys.stderr)
+        """)
+        proc, out = self.run_cli("codex", mock, prompt="go")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        failure = self.read(out, "failure.md")
+        for target in (proc.stdout, failure):
+            self.assertIn("[REDACTED]", target)
+            self.assertNotIn("example", target)
+            self.assertNotIn("A"*8, target)
+        self.assertIn("ghp_example123", self.read(out, "events.jsonl"))
+        self.assertIn("example000", self.read(out, "stderr.log"))
+
+    def test_long_timeout_recommends_concise_fresh_session(self):
+        mock = self.write_mock("codex", """
+            print(json.dumps({"type":"thread.started","thread_id":"long-session"}))
+            for i in range(20):
+                print(json.dumps({"type":"item.completed","item":{"type":"web_search","id":str(i)}}), flush=True)
+            time.sleep(10)
+        """)
+        proc, out = self.run_cli("codex", mock, "--timeout", "1.5", prompt="go")
+        self.assertEqual(proc.returncode, 124, proc.stderr)
+        failure = self.read(out, "failure.md")
+        self.assertRegex(failure, r"最后有效进展距终止: \d+s")
+        for target in (failure, proc.stdout):
+            self.assertIn("工作区改动和最后输出", target)
+            self.assertIn("省略 --timeout，用精简交接启动新会话", target)
+            self.assertNotIn("--resume", target)
 
     def test_codex_auto_detects_custom_provider_or_base_url(self):
         mock = self.write_mock("codex", 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))')
@@ -301,7 +366,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.read(outdir, "out.md"), "native review")
                 self.assertEqual(self.read(outdir, "sid").strip(), "native-sid")
-                self.assertIn("🚀 Codex · default (high · review · sandbox)", proc.stdout)
+                self.assertIn("🚀 Codex · default (high · review · sandbox · strict-read-only)", proc.stdout)
                 argv = json.loads(argv_file.read_text())
                 self.assertIn("review", argv)
                 self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
@@ -575,8 +640,9 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("codex", mock, "--heartbeat", "0", prompt="do it")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "FINAL ANSWER")
-        header, rule, summary, report = proc.stdout.splitlines()
+        header, directory, rule, summary, report = proc.stdout.splitlines()
         self.assertEqual(header, "🚀 Codex · default (medium) · repo")
+        self.assertEqual(directory, f"运行目录: {outdir}")
         self.assertEqual(rule, "─" * 50)
         self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ✅ 完成 · 0 步$")
         self.assertEqual(report, f"      │    报告: {outdir / 'out.md'}")
@@ -585,8 +651,9 @@ class WorkerTests(unittest.TestCase):
         mock = self.write_mock("codex", "sys.exit(3)\n")
         proc, outdir = self.run_cli("codex", mock, "--heartbeat", "0", prompt="do it")
         self.assertEqual(proc.returncode, 3, proc.stderr)
-        header, rule, summary, failure, log, _ = proc.stdout.splitlines()
+        header, directory, rule, summary, failure, log, _ = proc.stdout.splitlines()
         self.assertEqual(header, "🚀 Codex · default (medium) · repo")
+        self.assertEqual(directory, f"运行目录: {outdir}")
         self.assertEqual(rule, "─" * 50)
         self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ❌ 失败 \(exit 3\) · 0 步$")
         self.assertEqual(failure, f"      │    失败摘要: {outdir / 'failure.md'}")
@@ -1871,6 +1938,61 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("max steps reached", failure)
         self.assertIn("partial progress before limit", failure)
 
+    def test_minimax_sqlite_startup_retry_preserves_both_attempts(self):
+        mock = self.write_mock("minimax", """
+            assert sys.stdin.read() == "go"
+            if not os.path.exists("attempt"):
+                open("attempt","w").close()
+                print("first attempt", file=sys.stderr)
+                print(json.dumps({"type":"exec.completed","result":{"status":"failed",
+                      "error":{"code":"SQLITE_BUSY","message":"open failed"}}}))
+                sys.exit(4)
+            print("second attempt", file=sys.stderr)
+            print(json.dumps({"type":"exec.completed","result":{"status":"succeeded","output":"recovered"}}))
+        """)
+        proc, out = self.run_cli("minimax", mock, prompt="go")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        info = json.loads(self.read(out, "result.json"))
+        self.assertTrue(info["startup_busy"] and info["startup_retried"])
+        self.assertIsNone(info["failure_kind"])
+        self.assertEqual(self.read(out, "out.md"), "recovered")
+        self.assertIn("重试一次", proc.stdout)
+        self.assertIn("first attempt", self.read(out, "stderr.log"))
+        self.assertIn("second attempt", self.read(out, "stderr.log"))
+        self.assertIn("SQLITE_BUSY", self.read(out, "events.jsonl"))
+        self.assertEqual(len(self.read(out, "events.jsonl").splitlines()), 2)
+
+    def test_minimax_repeated_lock_stops_after_second_launch(self):
+        mock = self.write_mock("minimax", """
+            print("database is locked", file=sys.stderr)
+            sys.exit(4)
+        """)
+        proc, out = self.run_cli("minimax", mock, prompt="go")
+        self.assertEqual(proc.returncode, 4, proc.stderr)
+        self.assertEqual(self.read(out, "stderr.log").count("database is locked"), 2)
+        self.assertEqual(json.loads(self.read(out, "result.json"))["failure_kind"], "startup_busy")
+        self.assertIn("已重试一次", self.read(out, "failure.md"))
+
+    def test_minimax_no_replay_after_work_session_resume_or_unrelated_failure(self):
+        for event, flags, code, error in (
+            ({"type":"item.started", "item":{"type":"tool_call"}}, [], 4, "SQLITE_BUSY"),
+            ({"type":"session.started", "sessionId":"sid"}, [], 4, "SQLITE_LOCKED"),
+            ({"type":"exec.completed", "result":{"sessionId":"sid","status":"failed"}}, [], 4, "SQLITE_BUSY"),
+            ({}, ["--resume", "old"], 4, "database is locked"),
+            ({}, [], 4, "server busy, account locked"),
+            ({}, [], 3, "SQLITE_BUSY"),
+        ):
+            with self.subTest(event=event, flags=flags, code=code, error=error):
+                mock = self.write_mock("minimax", f"""
+                    print(json.dumps({event!r}))
+                    print({error!r}, file=sys.stderr)
+                    sys.exit({code})
+                """)
+                proc, out = self.run_cli("minimax", mock, *flags, prompt="go")
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertFalse(json.loads(self.read(out, "result.json"))["startup_retried"])
+                self.assertEqual(len(self.read(out, "events.jsonl").splitlines()), 1)
+
     def test_minimax_rejects_fork_and_ephemeral(self):
         mock = self.write_mock("minimax", "")
         fork_proc = self.run_argv("minimax", mock, ["--fork", "mvs_123", "hi"])
@@ -3023,6 +3145,117 @@ class RunnerUnitTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("run_worker", SCRIPT)
         cls.worker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.worker)
+
+    def test_heartbeat_tracks_silent_events_tests_and_unconfirmed_devin(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
+            args = worker.build_parser().parse_args(["codex", "-d", temp])
+            ctx = worker.Ctx(args, False, False)
+            ui = worker.UI()
+            self.assertEqual(args.heartbeat, 40)
+            self.assertIsNone(args.timeout)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                clock.return_value = 34
+                sink = worker.jsonl_sink(ctx, io.StringIO(), lambda ev: None)
+                sink.feed(b'{"type":"turn.started"}\n')
+                clock.return_value = 39
+                ui.heartbeat(40, 2, ctx)
+                self.assertEqual(output.getvalue(), "")
+                clock.return_value = 40
+                ui.heartbeat(40, 2, ctx)
+                clock.return_value = 214
+                ui.heartbeat(40, 2, ctx)
+                ctx.active_tests = {"a": 182, "b": 201}
+                clock.return_value = 254
+                ui.heartbeat(40, 3, ctx)
+                ctx.active_tests.clear()
+                ctx.backend = "devin"
+                clock.return_value = 294
+                ui.heartbeat(40, 0, ctx)
+                clock.return_value = 350
+                ui.heartbeat(0, 0, ctx)
+            lines = output.getvalue()
+            self.assertEqual(lines.count("⏳"), 4)
+            self.assertIn("已执行 2 步 · 最近事件 6s 前", lines)
+            self.assertIn("3m 未收到后端事件，进程仍在运行", lines)
+            self.assertIn("已执行 3 步 · 测试运行中 1m12s", lines)
+            self.assertIn("Devin 会话尚未确认 · 暂时无法获取工具进度", lines)
+
+    def test_codex_heartbeat_test_duration_ends_on_completion(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
+            args = worker.build_parser().parse_args(["codex", "-d", temp, "--ignore-user-config"])
+            ctx = worker.Ctx(args, False, False)
+
+            def launch(ctx, cmd, *, sink, heartbeat, **kwargs):
+                sink.feed(b'{"type":"item.started","item":{"type":"command_execution","id":"t","command":"pytest"}}\n')
+                clock.return_value = 72
+                heartbeat()
+                sink.feed(b'{"type":"item.completed","item":{"type":"command_execution","id":"t"}}\n')
+                clock.return_value = 112
+                heartbeat()
+                sink.feed(b'{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n')
+                return 0
+
+            output = io.StringIO()
+            with patch.object(worker, "resolve_bin", return_value="codex"), \
+                    patch.object(worker, "execute", side_effect=launch), contextlib.redirect_stdout(output):
+                self.assertEqual(worker.run_codex(ctx, worker.UI())[:2], (0, 1))
+            self.assertIn("测试运行中 1m12s", output.getvalue())
+            self.assertIn("已执行 1 步 · 最近事件 40s 前", output.getvalue())
+
+    def test_minimax_backoff_respects_deadline_and_cancellation(self):
+        worker = self.worker
+        for stop in ("canceled", "timed_out", "interrupt", "deadline", "different_error"):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as temp:
+                ctx = worker.Ctx(worker.build_parser().parse_args(["minimax", "-d", temp]), False, False)
+                ctx.stderr_file.write_text("SQLITE_BUSY", encoding="utf-8")
+                ctx.deadline = 10.25 if stop == "deadline" else None
+
+                def launch(ctx, cmd, **kwargs):
+                    if stop in ("canceled", "timed_out"):
+                        setattr(ctx, stop, True)
+                    return 4
+
+                def pause(delay):
+                    if stop == "interrupt":
+                        raise KeyboardInterrupt
+                    clock.return_value += delay
+
+                with patch.object(time, "monotonic", return_value=10) as clock, \
+                        patch.object(time, "sleep", side_effect=pause) as sleep, \
+                        patch.object(worker.random, "uniform", return_value=1.2) as uniform, \
+                        patch.object(worker, "resolve_bin", return_value="mcode"), \
+                        patch.object(worker, "execute", side_effect=launch) as execute, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    worker.run_minimax(ctx, worker.UI())
+                if stop in ("canceled", "timed_out"):
+                    uniform.assert_not_called()
+                    sleep.assert_not_called()
+                else:
+                    uniform.assert_called_once_with(0.5, 1.5)
+                    sleep.assert_called_once_with(0.25 if stop == "deadline" else 1.2)
+                self.assertEqual(ctx.canceled, stop in ("canceled", "interrupt"))
+                self.assertEqual(ctx.timed_out, stop in ("timed_out", "deadline"))
+                self.assertEqual(execute.call_count, 2 if stop == "different_error" else 1)
+                self.assertIsNone(ctx.failure_kind)
+
+    def test_long_elapsed_timeout_ignores_late_teardown_events(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
+            ctx = worker.Ctx(worker.build_parser().parse_args(["codex", "-d", temp]), False, False)
+            ctx.record_session("s")
+            clock.return_value = 580
+            ctx.record_progress()
+            clock.return_value = 650
+            ctx.timed_out = True
+            ctx.record_progress()
+            action = worker.failure_action(ctx, 1, "")
+            self.assertIn("精简交接", action)
+            self.assertNotIn("--resume", action)
+            self.assertTrue(worker.write_failure(ctx, 124, "超时", 1, "10:50", action, ""))
+            self.assertIn("最后有效进展距终止: 1m10s", ctx.failure_file.read_text(encoding="utf-8"))
 
     def test_opencode_edit_paths_unified_diff(self):
         worker = self.worker

@@ -15,6 +15,7 @@ import os
 import pathlib
 import platform
 import queue
+import random
 import re
 import selectors
 import shutil
@@ -199,9 +200,27 @@ def fmt_elapsed(t0: float) -> str:
     return f"{min(hours, 99):02d}h+ "
 
 
+CREDENTIAL_RE = re.compile(
+    r"\b(?:sk-[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9_]{6,}|github_pat_[a-z0-9_]{6,})"
+    r"|(\bbearer[ \t]+)[a-z0-9._~+/=-]+"
+    r"""|(\b(?:[\w-]+[_-])?(?:api[_-]?key|access[_-]?key|token|key|secret|password)["']?[ \t]*[:=][ \t]*["']?)"""
+    r"""(?:bearer[ \t]+)?[^\[\s"',;&}\]]+""",
+    re.IGNORECASE,
+)
+
+
+def redact(text: str) -> str:
+    return CREDENTIAL_RE.sub(lambda m: (m[1] or m[2] or "") + "[REDACTED]", ANSI_RE.sub("", text))
+
+
+def duration(seconds: float) -> str:
+    minutes, sec = divmod(max(0, int(seconds)), 60)
+    return (f"{minutes}m" if minutes else "") + (f"{sec}s" if sec or not minutes else "")
+
+
 def safe_print(text: str = "") -> float:
     try:
-        print(text, flush=True)
+        print(redact(text), flush=True)
     except BrokenPipeError:
         pass
     return time.monotonic()
@@ -311,7 +330,7 @@ def wrap_display_lines(text: str, max_w: int) -> list[str]:
 
 
 def clean_progress_text(text: str) -> str:
-    cleaned = text.strip()
+    cleaned = redact(text).strip()
     if not cleaned:
         return ""
     cleaned = cleaned.replace("…", "...")
@@ -515,6 +534,8 @@ def handle_tools(tools, ctx, ui, steps_ref: dict, seen: set) -> None:
         elif tname in BASH_TOOLS:
             cmdstr = args.get("command", "")
             if isinstance(cmdstr, str) and TEST_BUILD_RE.search(cmdstr):
+                if tid:
+                    ctx.active_tests.setdefault(tid, time.monotonic())
                 ui.sub("🧪", "运行测试/检查中…")
         elif tname in TASK_TOOLS:
             desc = args.get("description") or args.get("subagent_type") or "subagent"
@@ -568,9 +589,21 @@ class UI:
         self.has_body = True
         self.last_sub = None
 
-    def heartbeat(self, seconds: int, steps: int) -> None:
-        if seconds > 0 and (time.monotonic() - self.last_print) >= seconds:
-            self.status("⏳", f"思考/执行中 ({steps} 步)...")
+    def heartbeat(self, seconds: int, steps: int, ctx: Ctx) -> None:
+        now = time.monotonic()
+        if seconds <= 0 or now - self.last_print < seconds:
+            return
+        if ctx.backend == "devin" and not ctx.sid:
+            detail = "Devin 会话尚未确认 · 暂时无法获取工具进度"
+        elif ctx.active_tests:
+            detail = f"测试运行中 {duration(now - min(ctx.active_tests.values()))}"
+        else:
+            idle = now - (ctx.last_event_at if ctx.last_event_at is not None else self.t0)
+            if ctx.last_event_at is None or idle >= 120:
+                detail = f"{duration(idle)} 未收到后端事件，进程仍在运行"
+            else:
+                detail = f"最近事件 {duration(idle)} 前"
+        self.status("⏳", f"已执行 {steps} 步 · {detail}", wrap=False)
 
     def elapsed(self) -> str:
         return fmt_elapsed(self.t0)
@@ -625,6 +658,7 @@ def jsonl_sink(ctx, events_file, handle_event) -> LineSink:
         except (ValueError, RecursionError):
             return
         if isinstance(ev, dict):
+            ctx.last_event_at = time.monotonic()
             try:
                 handle_event(ev)
             except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
@@ -711,6 +745,12 @@ class Ctx:
         self.include_user_config = bool(args.include_user_config)
         self.auth_or_connection_error = False
         self.work_started = False
+        self.started_at = time.monotonic()
+        self.last_event_at = None
+        self.last_progress_at = None
+        self.active_tests = {}
+        self.startup_busy = False
+        self.startup_retried = False
         self.report_source = None
         self.failure_kind = None
         self.last_status = ""
@@ -722,6 +762,11 @@ class Ctx:
         self.deadline = None
         self.cancel_sig = int(signal.SIGTERM)
         self.model, self.effort = resolve_model_effort(args, is_review)
+
+    def record_progress(self) -> None:
+        # Exclude shutdown drains and final report processing from progress.
+        if not self.timed_out and not self.canceled:
+            self.last_progress_at = time.monotonic()
 
     def record_session(self, sid: str) -> None:
         if not isinstance(sid, str) or not sid.strip():
@@ -741,7 +786,7 @@ class Ctx:
 
     def record_status(self, detail: str, *, error: bool = False) -> None:
         detail = ANSI_RE.sub("", detail)
-        self.last_status = detail[-1000:]
+        self.last_status = redact(detail)[-1000:]
         self.auth_or_connection_error = error and bool(AUTH_CONNECTION_RE.search(detail))
 
 
@@ -876,8 +921,8 @@ def log_error(ctx: Ctx, msg: str, mode: str = "a") -> None:
         with ctx.stderr_file.open(mode, encoding="utf-8") as log:
             log.write(msg + "\n")
     except OSError as exc:
-        print(f"❌ 无法写入日志 {ctx.stderr_file}: {exc}", file=sys.stderr, flush=True)
-    print(msg, file=sys.stderr, flush=True)
+        print(redact(f"❌ 无法写入日志 {ctx.stderr_file}: {exc}"), file=sys.stderr, flush=True)
+    print(redact(msg), file=sys.stderr, flush=True)
 
 
 @contextlib.contextmanager
@@ -1243,7 +1288,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                 msg = f"❌ 启动失败 {cmd[0]}: {exc}"
                 rc = 2 if isinstance(exc, _WindowsLaunchError) else 127
             err_out.write(msg + "\n")
-            print(msg, file=sys.stderr, flush=True)
+            print(redact(msg), file=sys.stderr, flush=True)
             return rc
 
         pgid = proc.pid
@@ -1458,9 +1503,36 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
     st = {
         "sid": "", "steps": 0, "last_agent_text": "", "final_text": "", "pending_note": "",
-        "last_files_sig": "", "last_test_announce": -1e9, "active_tests": set(),
+        "last_files_sig": "", "last_test_announce": -1e9,
         "is_error": False,
     }
+
+    completed_collab = set()
+
+    def show_collab(item: dict, completed: bool) -> None:
+        iid = item.get("id")
+        if iid and iid in completed_collab:
+            return
+        flush_pending_note()
+        if completed:
+            st["steps"] += 1
+            if iid:
+                completed_collab.add(iid)
+        action = {"spawn_agent": "委派", "send_input": "发送指令", "wait": "等待",
+                  "close_agent": "关闭"}.get(item.get("tool"), "协作")
+        status = "失败" if item.get("status") == "failed" else "完成" if completed else "中"
+        states = item.get("agents_states") or {}
+        count = len(item.get("receiver_thread_ids") or states)
+        targets = f" · {count} 个目标" if count else ""
+        if states:
+            running = sum(agent.get("status") in ("running", "pending_init") for agent in states.values())
+            done = sum(agent.get("status") == "completed" for agent in states.values())
+            errors = sum(agent.get("status") in ("errored", "interrupted", "not_found") for agent in states.values())
+            targets = "".join(f" · {n} 个{label}" for n, label in (
+                (running, "运行中"), (done, "已完成"), (errors, "异常"),
+            ) if n) or targets
+        # Delegate prompts and returned messages belong only in the raw event log.
+        ui.sub("🤝", f"子代理 · {action}{status}{targets}")
 
     def flush_pending_note() -> None:
         if st["pending_note"]:
@@ -1474,9 +1546,12 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         etype = ev.get("type", "")
         if etype in ("item.started", "item.updated", "item.completed"):
             ctx.work_started = True
+            ctx.record_progress()
             item = ev.get("item")
             if not isinstance(item, dict):
                 raise ValueError("invalid Codex item")
+            if item.get("type") == "collab_tool_call":
+                show_collab(item, etype == "item.completed")
             if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                 ctx.record_output(item["text"])
             if item.get("type") != "reasoning":
@@ -1493,7 +1568,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             if item.get("type") == "command_execution":
                 cstr = item.get("command", "")
                 if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
-                    st["active_tests"].add(item.get("id", ""))
+                    ctx.active_tests.setdefault(item.get("id", ""), time.monotonic())
                     if (time.monotonic() - st["last_test_announce"]) >= 15.0:
                         ui.sub("🧪", "运行测试/检查中…")
                         st["last_test_announce"] = time.monotonic()
@@ -1535,8 +1610,8 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 st["steps"] += 1
                 iid = item.get("id", "")
                 rc_cmd = item.get("exit_code")
-                if iid in st["active_tests"]:
-                    st["active_tests"].discard(iid)
+                if iid in ctx.active_tests:
+                    ctx.active_tests.pop(iid)
                     if rc_cmd not in (0, None):
                         ui.sub("⚠️", f"测试未通过 (exit={rc_cmd})，继续修复…")
                         st["last_test_announce"] = -1e9
@@ -1564,7 +1639,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             ui.status("⚠️", f"重试/提示: {detail[:160]}")
 
     def heartbeat() -> None:
-        ui.heartbeat(a.heartbeat, st["steps"])
+        ui.heartbeat(a.heartbeat, st["steps"], ctx)
 
     with staged_report(stage):
         with ctx.events_file.open("w", encoding="utf-8") as ev_out:
@@ -1637,6 +1712,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
         if etype in ("tool_progress", "tool_use_summary") or (etype == "assistant" and not ev.get("error")):
             ctx.work_started = True
+            ctx.record_progress()
         if etype in ("assistant", "tool_progress", "tool_use_summary"):
             st["end_turn_text"] = ""
             st["final_result_text"] = ""
@@ -1707,14 +1783,23 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                             st["last_files_sig"] = rp
                 elif tname in BASH_TOOLS:
                     cstr = tinp.get("command", "")
-                    if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr) and (time.monotonic() - st["last_test_announce"]) >= 15.0:
-                        ui.sub("🧪", "运行测试/检查中…")
-                        st["last_test_announce"] = time.monotonic()
+                    if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
+                        if tid:
+                            ctx.active_tests.setdefault(tid, time.monotonic())
+                        if (time.monotonic() - st["last_test_announce"]) >= 15.0:
+                            ui.sub("🧪", "运行测试/检查中…")
+                            st["last_test_announce"] = time.monotonic()
                 elif tname in TASK_TOOLS:
                     desc = tinp.get("description") or tinp.get("subagent_type") or "subagent"
                     ui.sub("🤝", f"子代理: {desc}")
 
+        elif etype == "user":
+            for block in (ev.get("message") or {}).get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    ctx.active_tests.pop(block.get("tool_use_id"), None)
+                    ctx.record_progress()
         elif etype == "result":
+            ctx.active_tests.clear()
             st["buffered_texts"].clear()
             st["final_result_text"] = ""
             if isinstance(ev.get("result"), str) and ev["result"].strip():
@@ -1741,7 +1826,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             cwd=cwd,
             feed_bytes=feed,
             sink=jsonl_sink(ctx, ev_out, handle_event),
-            heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
+            heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"], ctx),
         )
 
     if rc == 0 and st["is_error"]:
@@ -1795,7 +1880,7 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         if msg:
             with ctx.stderr_file.open("a", encoding="utf-8") as fh:
                 fh.write(msg + "\n")
-            print(msg, file=sys.stderr, flush=True)
+            print(redact(msg), file=sys.stderr, flush=True)
             return fork_rc, 0, ""
         resume_sid = match.group(1)
         ctx.record_session(resume_sid)
@@ -1829,10 +1914,14 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             ctx.record_status(str(msg), error=True)
             ui.status("⚠️", f"错误: {str(msg)[:160]}")
             return
+        if role == "tool":
+            ctx.active_tests.pop(ev.get("tool_call_id"), None)
+            ctx.record_progress()
         if role != "assistant":
             return
 
         ctx.work_started = True
+        ctx.record_progress()
         st["last_assistant_text"] = ""
         txt = content_text(ev.get("content"))
         ctx.record_output(txt)
@@ -1860,7 +1949,7 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 cmd,
                 cwd=ctx.repo,
                 sink=jsonl_sink(ctx, ev_out, handle_event),
-                heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
+                heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"], ctx),
                 stderr_mode="a" if fork_ran else "w",
             )
 
@@ -1876,6 +1965,40 @@ LOWERCASE_EDIT_TOOLS = frozenset({
 })
 LOWERCASE_BASH_TOOLS = frozenset({"bash", "shell", "exec", "command"})
 LOWERCASE_TASK_TOOLS = frozenset({"task", "agent", "subagent", "dispatch"})
+
+
+SQLITE_BUSY_RE = re.compile(
+    r"\b(?:SQLITE_(?:BUSY|LOCKED)(?:_\w+)?|database(?: table| schema)? is (?:locked|busy))\b",
+    re.IGNORECASE,
+)
+
+
+def _minimax_startup_busy(ctx: Ctx, rc: int, lock_event: bool, stderr_start: int) -> bool:
+    if (ctx.backend != "minimax" or rc != 4 or ctx.a.resume is not None
+            or ctx.canceled or ctx.timed_out or ctx.work_started or ctx.sid
+            or ctx.failure_kind or ctx.last_output):
+        return False
+    if ctx.stage_file.exists() and ctx.stage_file.stat().st_size:
+        return False
+    return lock_event or bool(SQLITE_BUSY_RE.search(read_stderr_tail(ctx.stderr_file, stderr_start)))
+
+
+def _minimax_backoff(ctx: Ctx, ui: UI) -> bool:
+    delay = random.uniform(0.5, 1.5)
+    ui.status("🔁", f"MiniMax 启动时 SQLite 被锁定，{delay:.1f}s 后重试一次")
+    if ctx.deadline is not None:
+        delay = min(delay, max(0.0, ctx.deadline - time.monotonic()))
+    try:
+        time.sleep(delay)
+    except KeyboardInterrupt:
+        ctx.canceled = True
+        ctx.cancel_sig = int(signal.SIGINT)
+    if ctx.canceled or ctx.timed_out:
+        return False
+    if ctx.deadline is not None and time.monotonic() >= ctx.deadline:
+        ctx.timed_out = True
+        return False
+    return True
 
 
 def _minimax_exit_code(tc: dict):
@@ -1922,8 +2045,8 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
     st = {
         "steps": 0, "last_agent_text": "", "final_output": "",
-        "pending_note": "", "msg_chunks": {}, "counted_tools": set(),
-        "announced_tools": set(), "active_tests": set(), "last_files_sig": "",
+        "pending_note": "", "msg_chunks": {}, "counted_tools": set(), "lock_event": False, "session_seen": False,
+        "announced_tools": set(), "last_files_sig": "",
         "last_test_announce": -1e9, "is_error": False,
     }
 
@@ -1938,6 +2061,15 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     def handle_event(ev: dict) -> None:
         etype = ev.get("type", "")
         ev_sid = ev.get("sessionId")
+        if etype in ("session.started", "session.resumed"):
+            st["session_seen"] = True
+        if etype in ("turn.failed", "error", "exec.completed"):
+            result = ev.get("result") if etype == "exec.completed" else ev
+            if isinstance(result, dict):
+                if any(SQLITE_BUSY_RE.search(str(result.get(k))) for k in ("error", "message", "code")):
+                    st["lock_event"] = True
+                if result.get("sessionId") or ev_sid:
+                    st["session_seen"] = True
         if (ev_sid and ev_sid != ctx.sid and etype in (
                 "session.started", "session.resumed", "turn.started", "item.started", "item.updated", "item.completed",
                 "turn.completed")):
@@ -1949,6 +2081,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
         if etype in ("item.started", "item.updated", "item.completed"):
             ctx.work_started = True
+            ctx.record_progress()
             item = ev.get("item")
             if not isinstance(item, dict):
                 raise ValueError("invalid MiniMax item")
@@ -2002,7 +2135,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                         cstr = tinp.get("command", "")
                         if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
                             st["announced_tools"].add(tid)
-                            st["active_tests"].add(tid)
+                            ctx.active_tests.setdefault(tid, time.monotonic())
                             if (time.monotonic() - st["last_test_announce"]) >= 15.0:
                                 ui.sub("🧪", "运行测试/检查中…")
                                 st["last_test_announce"] = time.monotonic()
@@ -2011,8 +2144,8 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                         desc = tinp.get("description") or tinp.get("agent") or tinp.get("subagent_type") or "subagent"
                         ui.sub("🤝", f"子代理: {desc}")
 
-                if tid in st["active_tests"] and (etype == "item.completed" or tc.get("status") in (2, 3)):
-                    st["active_tests"].discard(tid)
+                if tid in ctx.active_tests and (etype == "item.completed" or tc.get("status") in (2, 3)):
+                    ctx.active_tests.pop(tid)
                     rc_cmd = _minimax_exit_code(tc)
                     if rc_cmd not in (0, None):
                         ui.sub("⚠️", f"测试未通过 (exit={rc_cmd})，继续修复…")
@@ -2020,6 +2153,8 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             return
 
         if etype == "turn.completed":
+            ctx.work_started = True
+            ctx.record_progress()
             st["pending_note"] = ""
             st["is_error"] = False
             ctx.record_status(etype)
@@ -2047,6 +2182,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 ctx.record_status(f"exec.completed ({status}): {detail}", error=True)
                 ui.status("⚠️", f"MiniMax 错误 ({status}): {detail[:160]}")
             else:
+                ctx.work_started = True
                 res_sid = res.get("sessionId") or ev_sid
                 if res_sid and res_sid != ctx.sid:
                     ctx.record_session(res_sid)
@@ -2060,14 +2196,29 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             else:
                 cmd.extend(["--append-system-prompt", instructions])
             with ctx.events_file.open("w", encoding="utf-8") as ev_out:
-                rc = execute(
-                    ctx,
-                    cmd,
-                    cwd=ctx.repo,
-                    feed_bytes=ctx.prompt.encode("utf-8"),
-                    sink=jsonl_sink(ctx, ev_out, handle_event),
-                    heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
-                )
+                stderr_start = 0
+                for attempt in range(2):
+                    rc = execute(
+                        ctx, cmd, cwd=ctx.repo, feed_bytes=ctx.prompt.encode("utf-8"),
+                        sink=jsonl_sink(ctx, ev_out, handle_event),
+                        heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"], ctx),
+                        stderr_mode="a" if attempt else "w",
+                    )
+                    if st["session_seen"] or not _minimax_startup_busy(ctx, rc, st["lock_event"], stderr_start):
+                        break
+                    ctx.startup_busy = True
+                    if attempt:
+                        ctx.failure_kind = "startup_busy"
+                        break
+                    if not _minimax_backoff(ctx, ui):
+                        break
+                    # Both logs span attempts. Only the second attempt can provide a report.
+                    with ctx.stderr_file.open("a", encoding="utf-8") as log:
+                        log.write("\n--- MiniMax SQLite startup lock (exit 4), retry 1/1 ---\n")
+                    stderr_start = ctx.stderr_file.stat().st_size
+                    ctx.startup_retried = True
+                    st["is_error"] = st["lock_event"] = False
+                    ctx.record_status("")
         for chunks in st["msg_chunks"].values():
             partial = "".join(chunks)
             if partial.strip():
@@ -2197,7 +2348,6 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
     st = {"steps": 0}
     seen_tools = set()
-    test_tools = set()
     partial = []
     final_text = ""
     stop_reason = ""
@@ -2208,6 +2358,8 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     def handle_event(ev: dict) -> None:
         nonlocal final_text, stop_reason, error, total_cost, session_id
         etype = ev.get("type")
+        if etype in ("message_update", "message_end", "tool_execution_update", "tool_execution_end"):
+            ctx.record_progress()
         if etype == "session":
             sid = ev.get("id")
             if isinstance(sid, str) and sid.strip():
@@ -2248,16 +2400,14 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 total_cost += amount
         elif etype == "tool_execution_start":
             ctx.work_started = True
+            ctx.record_progress()
             name = ev.get("toolName", "")
             tid = ev.get("toolCallId")
             args = parse_tool_args(ev.get("args"))
             label = {"edit": "Edit", "write": "Write", "bash": "Bash", "powershell": "Shell"}.get(name, name)
             handle_tools([{"id": tid, "name": label, "arguments": args}], ctx, ui, st, seen_tools)
-            command = args.get("command")
-            if tid and label in BASH_TOOLS and isinstance(command, str) and TEST_BUILD_RE.search(command):
-                test_tools.add(tid)
-        elif etype == "tool_execution_end" and ev.get("toolCallId") in test_tools:
-            test_tools.discard(ev["toolCallId"])
+        elif etype == "tool_execution_end" and ev.get("toolCallId") in ctx.active_tests:
+            ctx.active_tests.pop(ev["toolCallId"])
             if ev.get("isError"):
                 ui.sub("⚠️", "测试/检查未通过，继续处理…")
         elif etype == "auto_retry_end" and ev.get("success") is False:
@@ -2271,7 +2421,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     with ctx.events_file.open("w", encoding="utf-8") as ev_out:
         rc = execute(ctx, cmd, cwd=repo, feed_bytes=prompt.encode("utf-8"),
                      sink=jsonl_sink(ctx, ev_out, handle_event),
-                     heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]))
+                     heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"], ctx))
 
     # Pi emits the header before auth checks and message_end before it writes the
     # message. Confirm the session on disk once the child has finished.
@@ -2368,7 +2518,6 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     pending_text = []
     seen_tools = set()
     announced_tools = set()
-    active_tests = set()
     seen_messages = set()
     settled_messages = set()
     seen_step_finish_ids = set()
@@ -2437,6 +2586,8 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         part = ev.get("part")
         if not isinstance(part, dict):
             return
+        if etype in ("text", "reasoning", "step_finish"):
+            ctx.record_progress()
         raw_message = part.get("messageID")
         part_message = raw_message if isinstance(raw_message, str) and raw_message else None
         # The CLI can replay missing parts from earlier messages after the final stop.
@@ -2490,6 +2641,7 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             if current:
                 flush_progress()
             ctx.work_started = True
+            ctx.record_progress()
             tool_id = part.get("callID") or part.get("id")
             tool_id = tool_id if isinstance(tool_id, str) else ""
             if not tool_id or tool_id not in seen_tools:
@@ -2517,10 +2669,10 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     if isinstance(command, str) and TEST_BUILD_RE.search(command):
                         if tool_id:
                             announced_tools.add(tool_id)
-                            active_tests.add(tool_id)
+                            ctx.active_tests.setdefault(tool_id, time.monotonic())
                         ui.sub("🧪", "运行测试/检查中…")
-            if tool_id and tool_id in active_tests and state.get("status") in ("completed", "error"):
-                active_tests.discard(tool_id)
+            if tool_id and tool_id in ctx.active_tests and state.get("status") in ("completed", "error"):
+                ctx.active_tests.pop(tool_id)
                 exit_code = _opencode_test_exit(state)
                 if exit_code not in (0, None):
                     ui.sub("⚠️", f"测试未通过 (exit={exit_code})，继续修复…")
@@ -2530,7 +2682,7 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     prompt = f"{instructions}\n\n{ctx.prompt}"
     with ctx.events_file.open("w", encoding="utf-8") as ev_out:
         rc = execute(ctx, cmd, cwd=ctx.repo, feed_bytes=prompt.encode("utf-8"),
-                     sink=jsonl_sink(ctx, ev_out, handle_event), heartbeat=lambda: ui.heartbeat(a.heartbeat, steps))
+                     sink=jsonl_sink(ctx, ev_out, handle_event), heartbeat=lambda: ui.heartbeat(a.heartbeat, steps, ctx))
 
     report = "\n\n".join(pending_text) if stop_reason == "stop" else ""
     if not rc and not failed and not report and not ctx.failure_kind:
@@ -2798,6 +2950,11 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 continue
             ev_out.write(raw.rstrip("\n") + "\n")
             ev_out.flush()
+            ctx.last_event_at = time.monotonic()
+            if cm.get("role") in ("assistant", "tool"):
+                ctx.record_progress()
+            if cm.get("role") == "tool":
+                ctx.active_tests.pop(cm.get("tool_call_id"), None)
             if cm.get("role") == "assistant":
                 think_txt = extract_thinking(cm)
                 tools = cm.get("tool_calls") or []
@@ -2891,7 +3048,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 cwd=ctx.repo,
                 sink=sink,
                 tick=poll_db,
-                heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
+                heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"], ctx),
                 select_timeout=1.0,
             )
             db_available = not ctx.missing_bin and poll_db(final=True)
@@ -3377,6 +3534,10 @@ def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
     if (ctx.backend in ("pi", "opencode") and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return f"检查 {ctx.title} 所选模型的提供商认证和连接后再继续"
+    long_run = ctx.last_progress_at is not None and time.monotonic() - ctx.started_at >= 600
+    if ctx.timed_out and (steps >= 20 or long_run):
+        review = "，保留原只读评审参数" if ctx.is_review else ""
+        return f"先核对工作区改动和最后输出，省略 --timeout，用精简交接启动新会话{review}"
     if not protected and has_progress:
         action = "先检查工作区改动和失败原因"
         if ctx.is_review:
@@ -3391,12 +3552,12 @@ def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
     return "查看下方错误和日志，解决失败原因后再继续"
 
 
-def read_stderr_tail(path: pathlib.Path) -> str:
+def read_stderr_tail(path: pathlib.Path, start: int = 0) -> str:
     limit = 4096
     try:
         with path.open("rb") as log:
             size = log.seek(0, os.SEEK_END)
-            log.seek(max(size - limit, 0))
+            log.seek(max(size - limit, start))
             content = ANSI_RE.sub("", log.read(limit).decode("utf-8", errors="replace")).strip()
             if size > limit:
                 return f"（仅末尾 {limit} 字节）\n" + content
@@ -3407,10 +3568,17 @@ def read_stderr_tail(path: pathlib.Path) -> str:
 
 def write_failure(ctx: Ctx, rc: int, state: str, steps: int, elapsed: str, action: str, tail: str) -> bool:
     status = ctx.last_status.strip() or "（无）"
-    sid = ANSI_RE.sub("", ctx.sid)[:256] or "（无）"
+    sid = redact(ctx.sid)[:256] or "（无）"
+    extra = ""
+    if ctx.timed_out:
+        stopped = min(time.monotonic(), ctx.deadline) if ctx.deadline is not None else time.monotonic()
+        age = "无有效进展" if ctx.last_progress_at is None else duration(stopped - ctx.last_progress_at)
+        extra += f"- 最后有效进展距终止: {age}\n"
+    if ctx.startup_retried:
+        extra += "- MiniMax 启动时遇到 SQLite 锁 (exit 4)，已重试一次\n"
 
     def excerpt(block: str, limit: int) -> str:
-        encoded = "\n".join(f"    {line}" for line in block.splitlines()).encode("utf-8", errors="replace")
+        encoded = "\n".join(f"    {line}" for line in redact(block).splitlines()).encode("utf-8", errors="replace")
         if len(encoded) > limit:
             prefix = "    …\n    "
             budget = limit - len(prefix.encode("utf-8"))
@@ -3419,7 +3587,7 @@ def write_failure(ctx: Ctx, rc: int, state: str, steps: int, elapsed: str, actio
 
     body = (f"# 运行失败\n\n- 退出码: {rc}\n- 状态: {state}\n"
             f"- 超时: {'是' if state == '超时' else '否'}\n- 已执行步数: {steps}\n- 耗时: {elapsed}\n"
-            f"- SID: {sid}\n- 下一步: {action}\n\n"
+            f"{extra}- SID: {sid}\n- 下一步: {action}\n\n"
             f"## 最后一条结构化错误或状态\n\n{excerpt(status, 1024)}\n\n"
             f"## stderr.log 尾部\n\n{excerpt(tail, 4096)}\n")
     if ctx.last_output:
@@ -3452,6 +3620,7 @@ def write_result(ctx: Ctx, ui: UI, rc: int, steps: int) -> None:
         "failure_kind": kind, "steps": steps, "elapsed_seconds": round(time.monotonic() - ui.t0, 3),
         "work_started": bool(ctx.work_started or steps or rc == 0),
         "session_confirmed": bool(ctx.sid and not ctx.a.ephemeral),
+        "startup_busy": ctx.startup_busy, "startup_retried": ctx.startup_retried,
         "report_complete": rc == 0, "report_source": ctx.report_source,
     }
     write_private_text(ctx.result_file, json.dumps(record, indent=2) + "\n")
@@ -3624,12 +3793,18 @@ def main() -> int:
         meta_parts.append(mode_label)
     if ctx.review_protection:
         meta_parts.append(ctx.review_protection)
+    if args.strict_read_only:
+        meta_parts.append("strict-read-only")
+    if args.ephemeral:
+        meta_parts.append("ephemeral")
 
     model_display = ctx.model or "default"
     if meta_parts:
         safe_print(f"🚀 {ctx.title} · {model_display} ({' · '.join(meta_parts)}) · {ctx.repo_name}")
     else:
         safe_print(f"🚀 {ctx.title} · {model_display} · {ctx.repo_name}")
+    limit = f" · 硬时限 {args.timeout:g}s" if args.timeout is not None else ""
+    safe_print(f"运行目录: {ctx.out_dir}{limit}")
     ui.last_print = safe_print(RULE_LINE)
 
     rc = 2
