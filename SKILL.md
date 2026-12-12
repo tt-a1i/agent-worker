@@ -43,11 +43,11 @@ Resolve `<skill-dir>` to this file's directory. Run `python3 "<skill-dir>/script
   - **Mode, config & checks**: `--review`, `--resume <sid>` / `--fork <sid>`, `--ephemeral`, `--include-user-config` / `--ignore-user-config` (`codex`/`claude`/`qoder`; Codex auto-keeps user config on custom providers), `--doctor [backend]` (local config & CLI version check, no model call).
 - **Process ownership**: run each worker in its own native background tool call (or sequentially in foreground if unsupported). Never detach with `&` + `sleep` polling or multiplex multiple workers in one shell command.
 - **Reading outcomes**:
-  - On exit `0`: read the exact report path printed in the summary.
-  - On failure: start with `failure.md` when present, then check `stderr.log` / `events.jsonl`.
+  - On exit `0`: read the non-empty final report at the exact path printed in the summary. The output directory also contains `result.json` with status, review protection, report source, and completion flags.
+  - On failure: treat any report as partial. Start with `failure.md` when present, then check `stderr.log` / `events.jsonl`.
 - **Isolated auth/connection/provider retries** (isolated `codex`/`claude`/`qoder` runs only; not for timeouts or cancellations):
-  - **Read-only run, or write run with no work started and no `sid`**: safe to retry immediately with `--include-user-config`.
-  - **Write run that already started work (even an unfinished tool call) or recorded a `sid`**: inspect `git status --short` / `git diff HEAD` first before retrying or resuming.
+  - **Sandboxed review, or run with no work started and no confirmed session**: retry with `--include-user-config`.
+  - **Write run or prompt-only review that started work (even an unfinished tool call) or recorded a `sid`**: inspect `git status --short` / `git diff HEAD` first. Retry reviews with `--review`. A plain `--resume` permits edits.
 
 ### Execute Task
 Write concise, natural prompts: state the goal, known facts the worker would otherwise have to reconstruct (repro command, observed vs. expected behavior, intentional constraints), and hard boundaries—leave the investigation path to the worker instead of prescribing step-by-step checklists or rigid form fields.
@@ -71,12 +71,12 @@ When remaining risk or uncertainty justifies a second pass, hand the branch to a
 
 ### Read-only Review
 
-Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request. Codex custom reviews use an OS read-only sandbox (`--sandbox read-only`). Pi custom reviews allow only `read`, `grep`, `find`, and `ls`, disable extensions and MCP, and include the read-only instructions in the prompt. OpenCode uses `--agent plan` and prompts the agent to avoid writing plan files or changing files through shell commands or other tools. It retains user configuration and uses `--auto` to approve permissions that are not explicitly denied; the prompt does not guarantee read-only behavior. Use an OS sandbox when the review requires filesystem-level enforcement.
+Use `--review` only for parallel multi-model reviews, plan critique, high-risk/pre-release final review, or an explicit read-only request. For enforced restrictions add `--strict-read-only` to `--review` or a Codex diff target. Keep `-d` and `-o` outside the checkout. Strict mode accepts Codex (`sandbox`, OS read-only for custom and native reviews) and Pi (`tools`, only `read`, `grep`, `find`, `ls`, no extensions or MCP). Choose Codex for filesystem enforcement. All other backends show `prompt` and can still write, including OpenCode with `--agent plan --auto`.
 
 Pi reviews skip startup package installs and stop before launch if Pi would migrate project commands, lock project settings inside the checkout, or use an agent configuration directory inside the checkout. When the session directory is inside the checkout, use `--ephemeral` or configure session storage outside the checkout before running a resumable review.
 ```bash
 # Codex native diff review (--base / --commit / --uncommitted take no prompt):
-python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --review --base "$base"
+python3 "<skill-dir>/scripts/run_worker.py" codex -C "$repo" --strict-read-only --base "$base"
 
 # Custom prompt review (add --ephemeral only if you will not --resume):
 python3 "<skill-dir>/scripts/run_worker.py" qoder -C "$repo" --review <<'EOF'

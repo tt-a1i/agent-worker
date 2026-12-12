@@ -153,17 +153,23 @@ After single-branch implementation, hand the branch to a different backend using
 
 ### Read-only review
 
-Use `--review` for parallel multi-model reviews, plan critique, or a read-only final review. For custom prompts the runner forbids changes to files, snapshots, and temporary artifacts. Codex uses an OS-level read-only sandbox for custom reviews. Pi allows only `read`, `grep`, `find`, and `ls`, and disables extensions and MCP. If an extension registers your model, select a model available without that extension for reviews.
+Use `--review` for parallel reviews, plan critique, or a final read-only review. Custom reviews require a prompt. The runner appends instructions against changing files, snapshots, and temporary artifacts. The startup summary shows the protection level.
+
+| Level | Backends | Protection |
+| --- | --- | --- |
+| `sandbox` | Codex | Both custom and native diff reviews use `--sandbox read-only -c approval_policy=never` |
+| `tools` | Pi | Only `read`, `grep`, `find`, and `ls` are available. Extensions and MCP are disabled. Choose a model that works without extensions |
+| `prompt` | Claude, Qoder, Kimi, Devin, MiniMax, OpenCode | Relies on instructions or agent settings. File writes remain possible |
+
+Use `--strict-read-only` with `--review` or a Codex diff target (`--base`, `--commit`, `--uncommitted`). Strict mode accepts only Codex and Pi. It requires the output directory and report outside the checkout, rejects links into it, and rejects output files with multiple hard links. Choose Codex for filesystem-level enforcement. Native diff targets take no prompt. Empty or whitespace-only values for `--base` and `--commit` are invalid.
 
 Pi reviews skip startup package installs. The runner stops before launching Pi if it would migrate `.pi/commands`, create a settings lock next to `.pi/settings.json` in the checkout, or use an agent configuration directory inside the checkout. If the session directory is inside the checkout, use `--ephemeral` for a one-off review or configure external session storage to keep the review resumable.
-
-Pi and OpenCode succeed only after a normal stop with non-blank final text. Empty or reasoning-only answers produce a failure summary.
 
 OpenCode reviews use `--agent plan` and a prompt that forbids writing plan files or modifying files via shell commands or other tools. They retain user configuration and use `--auto` to approve permissions that are not explicitly denied; the prompt does not guarantee read-only behavior. Use an OS sandbox for filesystem-level read-only enforcement.
 
 ```bash
 # Codex native diff review
-python3 scripts/run_worker.py codex -C "$repo" --review --base main
+python3 scripts/run_worker.py codex -C "$repo" --strict-read-only --base main
 
 # Custom review prompt
 python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
@@ -196,18 +202,25 @@ Use `-d` to choose the output directory and `--output` (also `-o` or `--out-file
 
 | File | Purpose |
 | --- | --- |
-| `out.md` | Final report (the only file to read on success) |
+| `out.md` | Final report on success. On failure it may contain partial output. Read the failure summary first |
+| `result.json` | Machine-readable outcome without prompts, report text, raw errors, paths, or session IDs |
 | `events.jsonl` | Raw backend event stream |
 | `failure.md` | Failure summary (except when the backend binary is missing) with exit code, status, progress, session ID, log tail, next step, and the last output excerpt when available (up to 2048 bytes) |
 | `stderr.log` | Backend stderr. Consult it and `events.jsonl` for more detail. |
 | `sid` | Confirmed session ID for `--resume` or `--fork`. For Pi, the file is written only after the session file is found on disk. Resuming by path records the canonical absolute path. |
 | `exit` | Final exit code |
 
+All eight backends require a normal exit, no unresolved structured errors, and a non-blank final report saved for this run to return `0`. Progress notes, tool calls, and reasoning alone do not qualify. Resume from a confirmed `sid` file. A supplied or generated ID alone does not confirm a session.
+
+The runner writes `result.json` at finalization. Argument errors and `--doctor` do not create run records. The file contains `backend`, `mode` (`exec`, `review`, `resume`, `fork`), `effort`, `review_protection` (`null` outside reviews), `status` (`success`, `failed`, `timeout`, `canceled`), `exit_code`, `failure_kind`, `steps`, `elapsed_seconds`, `work_started`, `session_confirmed`, `report_complete`, and `report_source`. Devin reports come from `sqlite` or `stdout`. Check for `failure_kind=missing_report` when a final answer is absent. Use `status` to detect timeouts because a backend can also exit with `124` on its own.
+
 The runner removes temporary prompt files when the run ends. On macOS and Linux it stores them in the output directory with mode `0600`. On Windows it stores them in a separate directory under the user's temp directory.
 
-After an isolated auth, connection, or provider failure, retry directly with `--include-user-config` for a read-only run or a write run that failed before any work or confirmed session. If a write run started work, even an unfinished tool call, or confirmed a session, read `failure.md` and inspect the checkout before deciding whether to `--resume`.
+After an isolated auth, connection, or provider failure, retry directly with `--include-user-config` for a sandboxed review or a task with no work started and no confirmed session. For write tasks and `prompt` reviews with progress (even an unfinished tool call) or a confirmed session, read `failure.md` and inspect the checkout first. Keep `--review` when retrying a review. A plain `--resume` switches to write mode.
 
 ## Environment variables and local config
+
+Only Codex, Claude, and Qoder support explicit `--ignore-user-config`. Only Codex supports `--skip-git-repo-check`. Kimi and Devin reject `-e`. The runner rejects unsupported combinations before launch.
 
 Run `python3 scripts/run_worker.py --doctor` to check local configuration, CLI paths and versions, and Codex provider detection. Add a backend name, such as `--doctor codex`, to check one backend. The check also lists any nested host variable names it detects and requires no prompt or model call.
 

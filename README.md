@@ -151,17 +151,23 @@ EOF
 
 ### 只读评审
 
-用 `--review` 并行请多个模型独立审查、评审方案，或在发版前做只读终审。运行器会在自定义提示词中禁止修改文件、快照和临时产物。Codex 为自定义评审启用操作系统只读沙箱。Pi 只开放 `read`、`grep`、`find` 和 `ls`，并禁用扩展和 MCP。若模型由扩展注册，评审时需改用无需该扩展的模型。
+用 `--review` 并行请多个模型独立审查、评审方案，或在发版前做只读终审。自定义评审需要提示词，运行器会追加禁止改动文件、快照和临时产物的说明。启动摘要会显示当前的只读保障级别。
+
+| 级别 | 后端 | 保障范围 |
+| --- | --- | --- |
+| `sandbox` | Codex | 自定义和原生 diff 评审都使用 `--sandbox read-only -c approval_policy=never` |
+| `tools` | Pi | 只开放 `read`、`grep`、`find` 和 `ls`，禁用扩展和 MCP。需要使用无需扩展即可运行的模型 |
+| `prompt` | Claude、Qoder、Kimi、Devin、MiniMax、OpenCode | 依赖提示词或代理配置，仍可能写入文件 |
+
+需要强制限制时，加上 `--strict-read-only`。必须同时指定 `--review` 或 Codex 原生目标（`--base`、`--commit`、`--uncommitted`）。严格模式仅允许 Codex 和 Pi，要求输出目录和报告都在工作区外，并拒绝指向仓库内的链接及已有多重硬链接的输出文件。需要文件系统级只读时选 Codex。原生目标不接受提示词，`--base` 和 `--commit` 不能传空值或纯空白。
 
 Pi 评审跳过启动时的包安装。有待迁移的 `.pi/commands`、会在仓库内创建设置锁的 `.pi/settings.json`，或仓库内的 Pi 配置目录时，运行器会在启动 Pi 前报错。若会话目录位于仓库内，可用 `--ephemeral` 做一次性评审，或把会话目录配置到仓库外，以便后续续跑。
-
-Pi 和 OpenCode 正常结束且最终答复含有非空白文本时才返回成功。空答复或只有推理内容的答复会写入失败摘要。
 
 OpenCode 评审使用 `--agent plan`，同时在提示词中禁止写入计划文件以及通过 shell 或其他工具修改文件。评审仍沿用用户配置，并使用 `--auto` 自动批准未被明确拒绝的权限；这些提示不能保证只读。需要在文件系统层面强制只读时，请使用操作系统沙箱。
 
 ```bash
 # Codex 原生 diff 评审
-python3 scripts/run_worker.py codex -C "$repo" --review --base main
+python3 scripts/run_worker.py codex -C "$repo" --strict-read-only --base main
 
 # 自定义评审提示词
 python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
@@ -194,18 +200,25 @@ EOF
 
 | 文件 | 说明 |
 | --- | --- |
-| `out.md` | 最终报告（成功时只需读它） |
+| `out.md` | 成功时为最终报告。失败时可能只有部分输出，请先读失败摘要 |
+| `result.json` | 本轮机器可读结果，不包含提示词、报告正文、原始错误、路径或会话 ID |
 | `events.jsonl` | 后端原始事件流 |
 | `failure.md` | 失败摘要（缺失后端二进制时除外），含退出码、状态、进度、会话 ID、日志尾部、下一步，以及可用时的最后输出摘录（最多 2048 字节） |
 | `stderr.log` | 后端 stderr，深入排查时与 `events.jsonl` 一起查看 |
 | `sid` | 已确认的会话 ID，用于 `--resume`/`--fork`。Pi 只在找到磁盘会话文件后写入，按路径续跑时保存规范绝对路径。 |
 | `exit` | 最终退出码 |
 
+八个后端都必须正常结束、没有未恢复的结构化错误，且已保存本轮非空最终报告，才会返回 `0`。只有进度、工具调用或推理内容时不能作为最终报告。续跑时请以本轮经确认的 `sid` 文件为准，传入或预生成的 ID 本身不能证明会话存在。
+
+运行器在收尾时写入 `result.json`。参数校验失败或 `--doctor` 不生成运行记录。文件包含 `backend`、`mode`（`exec`、`review`、`resume`、`fork`）、`effort`、`review_protection`（非评审时为 `null`）、`status`（`success`、`failed`、`timeout`、`canceled`）、`exit_code`、`failure_kind`、`steps`、`elapsed_seconds`、`work_started`、`session_confirmed`、`report_complete` 和 `report_source`。例如 Devin 的来源为 `sqlite` 或 `stdout`，缺少最终答复时可通过 `failure_kind=missing_report` 识别。判断超时请看 `status`，后端自身也可能返回 `124`。
+
 运行结束后会删除临时提示词文件。macOS 和 Linux 将文件保存在输出目录中，权限为 `0600`。Windows 将文件保存在用户临时目录下的独立目录中。
 
-隔离模式若遇到认证、连接或 provider 错误，只读任务或尚未开始工作且未确认会话的写任务可以直接加 `--include-user-config` 重试。写任务已有进度（包括已启动但未完成的工具调用）或已确认会话时，先读 `failure.md` 并检查工作区，再决定是否 `--resume`。
+隔离模式若遇到认证、连接或 provider 错误，受沙箱保护的评审或尚未开始工作且未确认会话的任务可以直接加 `--include-user-config` 重试。写任务和 `prompt` 评审已有进度（包括已启动但未完成的工具调用）或已确认会话时，先读 `failure.md` 并检查工作区。重新评审时保留 `--review`，直接 `--resume` 会进入可写模式。
 
 ## 环境变量与本地配置
+
+显式指定 `--ignore-user-config` 仅适用于 Codex、Claude 和 Qoder。`--skip-git-repo-check` 仅适用于 Codex。Kimi 和 Devin 不支持 `-e`。这些不支持的组合会在启动前报错。
 
 运行 `python3 scripts/run_worker.py --doctor` 检查本机配置、CLI 路径与版本，以及 Codex provider 检测结果。加上后端名（如 `--doctor codex`）可单独检查。自检还会列出当前检测到的嵌套宿主变量名，无需提示词或模型调用。
 

@@ -142,6 +142,11 @@ DEVIN_POLL_INTERVAL = 1.0
 THINK_INTERVAL = 12.0
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
 ISOLATED_BACKENDS = ("codex", "claude", "qoder")
+REVIEW_PROTECTION = {
+    "codex": "sandbox", "pi": "tools",
+    "claude": "prompt", "qoder": "prompt", "kimi": "prompt", "devin": "prompt",
+    "minimax": "prompt", "opencode": "prompt",
+}
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 OPENCODE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AUTH_CONNECTION_RE = re.compile(
@@ -606,7 +611,7 @@ class RawSink:
         pass
 
 
-def jsonl_sink(events_file, handle_event) -> LineSink:
+def jsonl_sink(ctx, events_file, handle_event) -> LineSink:
     """Decode one JSONL line at a time, log it verbatim, and hand dict events to the backend."""
 
     def process_line(line: bytes) -> None:
@@ -617,12 +622,35 @@ def jsonl_sink(events_file, handle_event) -> LineSink:
         events_file.flush()
         try:
             ev = json.loads(raw)
-        except (json.JSONDecodeError, ValueError):
+        except (ValueError, RecursionError):
             return
         if isinstance(ev, dict):
-            handle_event(ev)
+            try:
+                handle_event(ev)
+            except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+                # Keep draining the CLI and saving its output even if its protocol changed.
+                if ctx.failure_kind != "invalid_event":
+                    log_error(ctx, f"❌ {ctx.title} 事件格式异常 ({type(exc).__name__})，请检查 events.jsonl")
+                ctx.failure_kind = "invalid_event"
 
     return LineSink(process_line)
+
+
+def checkout_root(repo: pathlib.Path) -> pathlib.Path:
+    repo = repo.resolve()
+    return next((p for p in (repo, *repo.parents) if (p / ".git").exists()), repo)
+
+
+def inside_checkout(path: pathlib.Path, repo: pathlib.Path) -> bool:
+    return any(part == repo or (part.is_dir() and repo.is_dir() and part.samefile(repo))
+               for part in (path, *path.parents))
+
+
+def check_review_output(path: pathlib.Path, root: pathlib.Path) -> None:
+    # Check both the directory entry (replace/unlink) and its destination (open).
+    if (inside_checkout(path, root) or inside_checkout(path.resolve(), root)
+            or (path.is_file() and path.stat().st_nlink > 1)):
+        raise ValueError(f"--strict-read-only requires output paths outside the checkout without hard links: {path}")
 
 
 class Ctx:
@@ -632,11 +660,17 @@ class Ctx:
         self.title = TITLES[self.backend]
         self.repo = os.path.abspath(args.repo)
         self.repo_name = os.path.basename(self.repo.rstrip("/\\")) or self.repo
+        self.mode = "resume" if args.resume else "fork" if args.fork else "review" if is_review else "exec"
+        self.review_protection = REVIEW_PROTECTION[self.backend] if is_review else None
+        if args.strict_read_only:
+            root = checkout_root(pathlib.Path(self.repo))
+            if args.out_file:
+                check_review_output(pathlib.Path(os.path.abspath(args.out_file)), root)
+            check_review_output(pathlib.Path(os.path.abspath(args.out_dir or tempfile.gettempdir())), root)
         if args.out_dir:
             self.out_dir = pathlib.Path(os.path.abspath(args.out_dir))
         else:
             self.out_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"worker.{self.backend}."))
-        self.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.out_file = (
             pathlib.Path(os.path.abspath(args.out_file)) if args.out_file else self.out_dir / "out.md"
         )
@@ -645,15 +679,27 @@ class Ctx:
         self.failure_file = self.out_dir / "failure.md"
         self.sid_file = self.out_dir / "sid"
         self.exit_file = self.out_dir / "exit"
+        self.result_file = self.out_dir / "result.json"
+        records = (self.events_file, self.stderr_file, self.failure_file, self.sid_file, self.exit_file, self.result_file)
+        if self.backend in ("codex", "minimax"):
+            self.stage_file = self.out_dir / f".out.stage.{os.getpid()}.md"
+            records += (self.stage_file,)
+        if args.strict_read_only:
+            for path in (self.out_file, *records):
+                check_review_output(path, root)
         report = self.out_file.resolve()
-        for reserved in (self.events_file, self.stderr_file, self.failure_file, self.sid_file, self.exit_file):
+        for reserved in records:
             target = reserved.resolve()
             # Reserve these names even before the run creates them on a case-insensitive volume.
-            same_name = (report.name.casefold() == target.name.casefold() and report.parent.is_dir()
-                         and target.parent.is_dir() and report.parent.samefile(target.parent))
+            same_parent = report.parent == target.parent or (
+                report.parent.is_dir() and target.parent.is_dir() and report.parent.samefile(target.parent)
+            )
+            same_name = report.name.casefold() == target.name.casefold() and same_parent
             if same_name or report == target or (report.is_file() and target.is_file() and report.samefile(target)):
                 raise ValueError(f"报告路径与运行记录冲突: {reserved}")
         # Never let a reused -d leak the previous run's terminal state.
+        self.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.result_file.unlink(missing_ok=True)
         self.exit_file.unlink(missing_ok=True)
         self.sid_file.unlink(missing_ok=True)
         if self.failure_file.is_file() or self.failure_file.is_symlink():
@@ -665,6 +711,8 @@ class Ctx:
         self.include_user_config = bool(args.include_user_config)
         self.auth_or_connection_error = False
         self.work_started = False
+        self.report_source = None
+        self.failure_kind = None
         self.last_status = ""
         self.last_output = ""
         self.sid = ""
@@ -676,6 +724,8 @@ class Ctx:
         self.model, self.effort = resolve_model_effort(args, is_review)
 
     def record_session(self, sid: str) -> None:
+        if not isinstance(sid, str) or not sid.strip():
+            return
         self.sid = sid
         if not self.a.ephemeral:
             self.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -830,16 +880,51 @@ def log_error(ctx: Ctx, msg: str, mode: str = "a") -> None:
     print(msg, file=sys.stderr, flush=True)
 
 
-def write_report(ctx: Ctx, body: str, rc: int, ui: UI) -> int:
+@contextlib.contextmanager
+def staged_report(stage: pathlib.Path):
+    stage.unlink(missing_ok=True)
     try:
+        yield
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def write_report(ctx: Ctx, body: str, rc: int, ui: UI, source: str, *,
+                 stage: pathlib.Path | None = None, partial: str = "") -> int:
+    """Only a visible, final answer can complete a successful run."""
+    if ctx.failure_kind == "invalid_event":
+        rc = rc or 1
+        ctx.record_status("后端事件格式异常，请检查 events.jsonl", error=True)
+    try:
+        if stage is not None and stage.is_file():
+            staged = stage.read_text(encoding="utf-8")
+            if ANSI_RE.sub("", staged).strip():
+                body, source = staged, "stage"
+                ctx.record_output(body)
+        if not ANSI_RE.sub("", body).strip():
+            if not rc:
+                ctx.failure_kind = "missing_report"
+                detail = f"{ctx.title} 未返回可信的非空最终报告"
+                ctx.record_status(detail, error=True)
+                ui.status("⚠️", detail)
+                rc = 1
+            body, source = partial, "partial"
         ctx.out_file.parent.mkdir(parents=True, exist_ok=True)
-        with ctx.out_file.open("w", encoding="utf-8", newline="") as report:
-            report.write(body or "")
-    except OSError as exc:
+        if stage is not None and source == "stage":
+            try:
+                stage.replace(ctx.out_file)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                shutil.copy2(stage, ctx.out_file)
+        else:
+            with ctx.out_file.open("w", encoding="utf-8", newline="") as report:
+                report.write(body)
+        ctx.report_source = source if body.strip() else None
+    except (OSError, UnicodeError) as exc:
+        ctx.failure_kind = "report_write"
         log_error(ctx, f"❌ 无法写入报告 {ctx.out_file}: {exc}")
         return rc or 2
-    if not body and rc == 0:
-        ui.status("⚠️", "报告内容为空")
     return rc
 
 
@@ -1278,12 +1363,9 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                         break
             wrc = proc.wait()
             rc = 124 if timed_out else wrc
+            sink.finish()
         finally:
             try:
-                try:
-                    sink.finish()
-                except Exception:
-                    pass
                 if reader is not None:
                     reader.close()
             finally:
@@ -1331,9 +1413,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
 
 def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
-    custom_review = ctx.is_review and not ctx.fixed_review_target and bool(ctx.prompt.strip())
-    stage = ctx.out_dir / f".out.stage.{os.getpid()}.md"
-    stage.unlink(missing_ok=True)
+    stage = ctx.stage_file
 
     cmd = [resolve_bin("codex"), "exec", "-C", ctx.repo]
     auto_provider = detect_codex_provider() if a.include_user_config is None else ""
@@ -1342,8 +1422,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         ui.status("ℹ️", f"检测到自定义 Codex provider ({auto_provider})，已自动保留用户配置", wrap=False)
     if not ctx.include_user_config:
         cmd.append("--ignore-user-config")
-    if custom_review:
-        # Keep the reads in the resumable thread. Native review uses a separate reviewer.
+    if ctx.is_review:
         cmd.extend(["--sandbox", "read-only", "-c", "approval_policy=never"])
     else:
         cmd.append("--dangerously-bypass-approvals-and-sandbox")
@@ -1366,7 +1445,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         cmd.extend(["resume", "--json", "-o", str(stage), a.resume, "-"])
     elif a.fork is not None:
         cmd.extend(["fork", "--json", "-o", str(stage), a.fork, "-"])
-    elif ctx.is_review and not custom_review:
+    elif ctx.fixed_review_target:
         cmd.extend(["review", "--json", "-o", str(stage)])
         if a.base:
             cmd.extend(["--base", a.base])
@@ -1378,7 +1457,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         cmd.extend(["--json", "-o", str(stage), "-"])
 
     st = {
-        "sid": "", "steps": 0, "last_agent_text": "", "pending_note": "",
+        "sid": "", "steps": 0, "last_agent_text": "", "final_text": "", "pending_note": "",
         "last_files_sig": "", "last_test_announce": -1e9, "active_tests": set(),
         "is_error": False,
     }
@@ -1395,17 +1474,22 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         etype = ev.get("type", "")
         if etype in ("item.started", "item.updated", "item.completed"):
             ctx.work_started = True
-            item = ev.get("item") or {}
-            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            item = ev.get("item")
+            if not isinstance(item, dict):
+                raise ValueError("invalid Codex item")
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
                 ctx.record_output(item["text"])
-        if etype == "thread.started":
+            if item.get("type") != "reasoning":
+                st["final_text"] = ""
+        if etype == "turn.started":
+            st["final_text"] = ""
+        elif etype == "thread.started":
             st["sid"] = ev.get("thread_id", "")
             if st["sid"]:
                 ctx.record_session(st["sid"])
                 ctx.record_status(etype)
         elif etype == "item.started":
             flush_pending_note()
-            item = ev.get("item") or {}
             if item.get("type") == "command_execution":
                 cstr = item.get("command", "")
                 if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
@@ -1414,13 +1498,14 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                         ui.sub("🧪", "运行测试/检查中…")
                         st["last_test_announce"] = time.monotonic()
         elif etype == "item.completed":
-            item = ev.get("item") or {}
             itype = item.get("type", "")
             if itype == "agent_message":
                 txt = item.get("text", "")
                 if txt.strip():
                     flush_pending_note()
                     st["last_agent_text"] = txt
+                    if item.get("phase") in (None, "final_answer"):
+                        st["final_text"] = txt
                     st["pending_note"] = txt
             elif itype == "reasoning":
                 if not st["pending_note"]:
@@ -1473,6 +1558,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             ctx.record_status(f"{etype}: {detail}", error=True)
             ui.status("⚠️", f"错误: {detail[:160]}")
         elif etype == "error":
+            st["is_error"] = True  # A later turn.completed can confirm recovery.
             detail = str(ev.get("message") or ev)
             ctx.record_status(f"{etype}: {detail}", error=True)
             ui.status("⚠️", f"重试/提示: {detail[:160]}")
@@ -1480,41 +1566,19 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     def heartbeat() -> None:
         ui.heartbeat(a.heartbeat, st["steps"])
 
-    try:
+    with staged_report(stage):
         with ctx.events_file.open("w", encoding="utf-8") as ev_out:
             rc = execute(
                 ctx,
                 cmd,
                 feed_bytes=None if ctx.fixed_review_target else ctx.prompt.encode("utf-8"),
-                sink=jsonl_sink(ev_out, handle_event),
+                sink=jsonl_sink(ctx, ev_out, handle_event),
                 heartbeat=heartbeat,
             )
         if rc == 0 and st["is_error"]:
             rc = 1
-        if stage.exists() and stage.stat().st_size > 0:
-            report_path = stage
-            try:
-                try:
-                    stage.replace(ctx.out_file)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    shutil.copy2(stage, ctx.out_file)
-                report_path = ctx.out_file
-            except OSError as exc:
-                log_error(ctx, f"❌ 无法写入报告 {ctx.out_file}: {exc}")
-                rc = rc or 2
-            if rc or ctx.timed_out or ctx.canceled:
-                try:
-                    ctx.record_output(report_path.read_text(encoding="utf-8", errors="replace"))
-                except OSError as exc:
-                    log_error(ctx, f"无法读取 Codex 报告摘录 {report_path}: {exc}")
-        elif st["last_agent_text"]:
-            rc = write_report(ctx, st["last_agent_text"], rc, ui)
-        elif rc == 0:
-            rc = write_report(ctx, "", rc, ui)
-    finally:
-        stage.unlink(missing_ok=True)
+        rc = write_report(ctx, st["final_text"], rc, ui, "agent_message",
+                          stage=stage, partial=st["last_agent_text"])
     return rc, st["steps"], ""
 
 
@@ -1539,23 +1603,19 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     if not ctx.include_user_config:
         cmd.extend(["--strict-mcp-config", "--setting-sources", "project,local"])
 
-    fallback_sid = ""
     if a.resume is not None:
-        fallback_sid = a.resume
         cmd.extend(["-r", a.resume])
     elif a.fork is not None:
         cmd.extend(["-r", a.fork, "--fork-session"])
     elif a.ephemeral:
         cmd.append("--no-session-persistence")
     else:
-        new_sid = str(uuid.uuid4())
-        cmd.extend(["--session-id", new_sid])
-        fallback_sid = new_sid
+        cmd.extend(["--session-id", str(uuid.uuid4())])
 
     st = {
         "sid": "", "steps": 0, "seen_texts": set(), "buffered_texts": {},
         "flushed_mids": set(), "seen_tools": set(), "last_assistant_text": "",
-        "final_result_text": "", "total_cost_usd": None, "total_credits": None,
+        "final_result_text": "", "end_turn_text": "", "total_cost_usd": None, "total_credits": None,
         "last_files_sig": "", "last_test_announce": -1e9, "is_error": False,
     }
 
@@ -1577,6 +1637,12 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
         if etype in ("tool_progress", "tool_use_summary") or (etype == "assistant" and not ev.get("error")):
             ctx.work_started = True
+        if etype in ("assistant", "tool_progress", "tool_use_summary"):
+            st["end_turn_text"] = ""
+            st["final_result_text"] = ""
+        if etype == "error" or (etype == "assistant" and ev.get("error")):
+            st["is_error"] = True
+            ctx.record_status(str(ev.get("error") or ev.get("message") or "error"), error=True)
         if etype == "assistant":
             msg = ev.get("message") or {}
             mid = str(msg.get("id") or "default")
@@ -1619,6 +1685,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 flush_mid(mid)
             elif stop_reason == "end_turn":
                 st["buffered_texts"].pop(mid, None)
+                st["end_turn_text"] = content_text(blocks)
 
             for block in blocks:
                 if not isinstance(block, dict) or block.get("type") != "tool_use":
@@ -1649,6 +1716,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
         elif etype == "result":
             st["buffered_texts"].clear()
+            st["final_result_text"] = ""
             if isinstance(ev.get("result"), str) and ev["result"].strip():
                 st["final_result_text"] = ev["result"]
                 ctx.record_output(ev["result"])
@@ -1656,9 +1724,9 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 st["total_cost_usd"] = ev["total_cost_usd"]
             if ev.get("total_credits") is not None:
                 st["total_credits"] = ev["total_credits"]
-            if ev.get("is_error"):
-                st["is_error"] = True
-                detail = str(ev.get("subtype") or ev.get("result") or "unknown error")
+            st["is_error"] = bool(ev.get("is_error") or ev.get("error") or str(ev.get("subtype", "")).startswith("error"))
+            if st["is_error"]:
+                detail = str(ev.get("subtype") or ev.get("error") or ev.get("result") or "unknown error")
                 summary = f"{detail}\n{ev.get('result', '')}\n{ev.get('errors', '')}"
                 ctx.record_status(summary, error=True)
                 ui.status("⚠️", f"{ctx.title} 错误: {detail[:160]}")
@@ -1672,16 +1740,15 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             cmd,
             cwd=cwd,
             feed_bytes=feed,
-            sink=jsonl_sink(ev_out, handle_event),
+            sink=jsonl_sink(ctx, ev_out, handle_event),
             heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
         )
 
     if rc == 0 and st["is_error"]:
         rc = 1
-    if rc == 0 and not a.ephemeral and fallback_sid and not st["sid"]:
-        ctx.record_session(fallback_sid)
-
-    rc = write_report(ctx, st["final_result_text"] or st["last_assistant_text"], rc, ui)
+    result = st["final_result_text"]
+    rc = write_report(ctx, result or st["end_turn_text"], rc, ui, "result" if result else "assistant",
+                      partial=st["last_assistant_text"])
 
     if backend == "qoder" and ctx.stderr_file.exists():
         for eline in ctx.stderr_file.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1734,7 +1801,6 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         ctx.record_session(resume_sid)
     elif a.resume is not None:
         resume_sid = a.resume
-        ctx.record_session(resume_sid)
 
     full_prompt = f"{ctx.prompt.rstrip()}\n\n[注：{worker_instructions(ctx)}]\n"
     use_prompt_file = (len(full_prompt.encode("utf-8")) > KIMI_PROMPT_FILE_THRESHOLD
@@ -1766,6 +1832,8 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         if role != "assistant":
             return
 
+        ctx.work_started = True
+        st["last_assistant_text"] = ""
         txt = content_text(ev.get("content"))
         ctx.record_output(txt)
         think_txt = extract_thinking(ev)
@@ -1791,14 +1859,14 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 ctx,
                 cmd,
                 cwd=ctx.repo,
-                sink=jsonl_sink(ev_out, handle_event),
+                sink=jsonl_sink(ctx, ev_out, handle_event),
                 heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
                 stderr_mode="a" if fork_ran else "w",
             )
 
     if rc == 0 and st["is_error"]:
         rc = 1
-    rc = write_report(ctx, st["last_assistant_text"], rc, ui)
+    rc = write_report(ctx, st["last_assistant_text"], rc, ui, "assistant", partial=ctx.last_output)
     return rc, st["steps"], ""
 
 
@@ -1833,8 +1901,7 @@ def _minimax_error_text(err) -> str:
 def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
     bin_path = resolve_bin("minimax", cwd=ctx.repo)
-    stage = ctx.out_dir / f".out.stage.{os.getpid()}.md"
-    stage.unlink(missing_ok=True)
+    stage = ctx.stage_file
     instructions = worker_instructions(ctx)
     use_prompt_file = WINDOWS and _is_batch(bin_path)
 
@@ -1852,10 +1919,9 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         cmd.extend(["--model", ctx.model])
     if a.resume is not None:
         cmd.extend(["--session", a.resume])
-        ctx.record_session(a.resume)
 
     st = {
-        "sid": a.resume or "", "steps": 0, "last_agent_text": "", "final_output": "",
+        "steps": 0, "last_agent_text": "", "final_output": "",
         "pending_note": "", "msg_chunks": {}, "counted_tools": set(),
         "announced_tools": set(), "active_tests": set(), "last_files_sig": "",
         "last_test_announce": -1e9, "is_error": False,
@@ -1872,9 +1938,10 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     def handle_event(ev: dict) -> None:
         etype = ev.get("type", "")
         ev_sid = ev.get("sessionId")
-        if ev_sid and str(ev_sid) != st["sid"]:
-            st["sid"] = str(ev_sid)
-            ctx.record_session(st["sid"])
+        if (ev_sid and ev_sid != ctx.sid and etype in (
+                "session.started", "session.resumed", "turn.started", "item.started", "item.updated", "item.completed",
+                "turn.completed")):
+            ctx.record_session(ev_sid)
 
         if etype in ("exec.started", "session.started", "session.resumed", "turn.started"):
             ctx.record_status(etype)
@@ -1882,9 +1949,9 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
         if etype in ("item.started", "item.updated", "item.completed"):
             ctx.work_started = True
-            item = ev.get("item") or {}
+            item = ev.get("item")
             if not isinstance(item, dict):
-                return
+                raise ValueError("invalid MiniMax item")
             itype = item.get("type", "")
             iid = str(item.get("id") or "")
 
@@ -1967,27 +2034,26 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
 
         if etype == "exec.completed":
             st["pending_note"] = ""
-            res = ev.get("result") or {}
+            res = ev.get("result")
             if not isinstance(res, dict):
-                return
-            res_sid = res.get("sessionId")
-            if res_sid and str(res_sid) != st["sid"]:
-                st["sid"] = str(res_sid)
-                ctx.record_session(st["sid"])
+                raise ValueError("invalid MiniMax result")
+            status = res.get("status")
             out = res.get("output")
             if isinstance(out, str) and out.strip():
-                st["final_output"] = out
                 ctx.record_output(out)
-            status = str(res.get("status") or "")
-            if status and status != "succeeded":
+            if status != "succeeded" or res.get("error"):
                 st["is_error"] = True
                 detail = _minimax_error_text(res.get("error") or status)
                 ctx.record_status(f"exec.completed ({status}): {detail}", error=True)
                 ui.status("⚠️", f"MiniMax 错误 ({status}): {detail[:160]}")
             else:
+                res_sid = res.get("sessionId") or ev_sid
+                if res_sid and res_sid != ctx.sid:
+                    ctx.record_session(res_sid)
+                st["final_output"] = out if isinstance(out, str) else ""
                 ctx.record_status("exec.completed")
 
-    try:
+    with staged_report(stage):
         with (private_prompt(ctx, instructions, ".txt") if use_prompt_file else contextlib.nullcontext()) as sys_file:
             if sys_file:
                 cmd.extend(["--append-system-prompt-file", str(sys_file)])
@@ -1999,7 +2065,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     cmd,
                     cwd=ctx.repo,
                     feed_bytes=ctx.prompt.encode("utf-8"),
-                    sink=jsonl_sink(ev_out, handle_event),
+                    sink=jsonl_sink(ctx, ev_out, handle_event),
                     heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]),
                 )
         for chunks in st["msg_chunks"].values():
@@ -2008,30 +2074,8 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 ctx.record_output(partial)
         if rc == 0 and st["is_error"]:
             rc = 1
-        if stage.exists() and stage.stat().st_size > 0:
-            report_path = stage
-            try:
-                try:
-                    stage.replace(ctx.out_file)
-                except OSError as exc:
-                    if exc.errno != errno.EXDEV:
-                        raise
-                    shutil.copy2(stage, ctx.out_file)
-                report_path = ctx.out_file
-            except OSError as exc:
-                log_error(ctx, f"❌ 无法写入报告 {ctx.out_file}: {exc}")
-                rc = rc or 2
-            if rc or ctx.timed_out or ctx.canceled:
-                try:
-                    ctx.record_output(report_path.read_text(encoding="utf-8", errors="replace"))
-                except OSError as exc:
-                    log_error(ctx, f"无法读取 MiniMax 报告摘录 {report_path}: {exc}")
-        elif st["final_output"] or st["last_agent_text"]:
-            rc = write_report(ctx, st["final_output"] or st["last_agent_text"], rc, ui)
-        elif rc == 0:
-            rc = write_report(ctx, "", rc, ui)
-    finally:
-        stage.unlink(missing_ok=True)
+        rc = write_report(ctx, st["final_output"], rc, ui, "exec.completed",
+                          stage=stage, partial=st["last_agent_text"] or ctx.last_output)
     return rc, st["steps"], ""
 
 
@@ -2107,20 +2151,16 @@ def _pi_session_directory(repo: pathlib.Path, agent_dir: pathlib.Path) -> pathli
     return (agent_dir / "sessions" / f"--{encoded_cwd}--").resolve()
 
 
-def _pi_inside(path: pathlib.Path, repo: pathlib.Path) -> bool:
-    return any(part == repo or (part.is_dir() and part.samefile(repo))
-               for part in (path, *path.parents))
-
-
 def _pi_review_preflight(repo: pathlib.Path, agent_dir: pathlib.Path, session_dir: pathlib.Path | None) -> None:
     project = repo / ".pi"
     if (project / "commands").exists() and not (project / "prompts").exists():
         raise ValueError("Pi 评审已停止：启动会把 .pi/commands 重命名为 .pi/prompts。请先单独处理迁移。")
-    if (project / "settings.json").exists() and _pi_inside(project.resolve(), repo):
+    root = checkout_root(repo)
+    if (project / "settings.json").exists() and inside_checkout(project.resolve(), root):
         raise ValueError("Pi 评审已停止：启动读取 .pi/settings.json 时会在仓库内创建锁。")
-    if _pi_inside(agent_dir, repo):
+    if inside_checkout(agent_dir, root):
         raise ValueError("Pi 评审已停止：配置目录位于仓库内。请将 PI_CODING_AGENT_DIR 指向仓库外。")
-    if session_dir is not None and _pi_inside(session_dir, repo):
+    if session_dir is not None and inside_checkout(session_dir, root):
         raise ValueError("Pi 评审已停止：会话目录位于仓库内。请使用 --ephemeral，或将会话目录配置到仓库外。")
 
 
@@ -2134,6 +2174,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         if ctx.is_review:
             _pi_review_preflight(repo, agent_dir, session_dir)
     except (OSError, ValueError, RuntimeError) as exc:
+        ctx.failure_kind = "preflight"
         ctx.record_status(str(exc), error=True)
         log_error(ctx, f"❌ {exc}", mode="w")
         return 2, 0, ""
@@ -2229,7 +2270,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     prompt = f"{worker_instructions(ctx)}\n\n{ctx.prompt}"
     with ctx.events_file.open("w", encoding="utf-8") as ev_out:
         rc = execute(ctx, cmd, cwd=repo, feed_bytes=prompt.encode("utf-8"),
-                     sink=jsonl_sink(ev_out, handle_event),
+                     sink=jsonl_sink(ctx, ev_out, handle_event),
                      heartbeat=lambda: ui.heartbeat(a.heartbeat, st["steps"]))
 
     # Pi emits the header before auth checks and message_end before it writes the
@@ -2242,18 +2283,20 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             ctx.record_session(session_id)
     if partial:
         ctx.record_output("".join(partial))
-    if not rc and not error:
+    if not rc and not error and not ctx.failure_kind:
         if stop_reason != "stop":
+            ctx.failure_kind = "missing_report"
             error = "Pi 未返回完整答复"
             if a.resume is not None and not session_id:
                 error += "，跨项目会话请使用 --fork"
         elif not final_text.strip():
+            ctx.failure_kind = "missing_report"
             error = "Pi 最终答复没有非空白文本"
     if error:
         ctx.record_status(str(error), error=True)
         ui.status("⚠️", f"Pi 错误: {str(error)[:160]}")
         rc = rc or 1
-    rc = write_report(ctx, final_text, rc, ui)
+    rc = write_report(ctx, final_text, rc, ui, "message_end")
     return rc, st["steps"], fmt_cost(total_cost, None)
 
 
@@ -2487,15 +2530,16 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     prompt = f"{instructions}\n\n{ctx.prompt}"
     with ctx.events_file.open("w", encoding="utf-8") as ev_out:
         rc = execute(ctx, cmd, cwd=ctx.repo, feed_bytes=prompt.encode("utf-8"),
-                     sink=jsonl_sink(ev_out, handle_event), heartbeat=lambda: ui.heartbeat(a.heartbeat, steps))
+                     sink=jsonl_sink(ctx, ev_out, handle_event), heartbeat=lambda: ui.heartbeat(a.heartbeat, steps))
 
     report = "\n\n".join(pending_text) if stop_reason == "stop" else ""
-    if not rc and not failed and not report:
+    if not rc and not failed and not report and not ctx.failure_kind:
+        ctx.failure_kind = "missing_report"
         detail = "OpenCode 未返回包含正文的完整答复"
         ctx.record_status(detail, error=True)
         ui.status("⚠️", detail)
         failed = True
-    rc = write_report(ctx, report, rc or int(failed), ui)
+    rc = write_report(ctx, report, rc or int(failed), ui, "step_finish")
     return rc, steps, fmt_cost(total_cost, None)
 
 
@@ -2864,7 +2908,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         log_error(ctx, f"⚠️ Devin {reason}，回退到清理 ANSI 后的 stdout 报告")
     body = report_text or ANSI_RE.sub("", bytes(sink.data).decode("utf-8", errors="replace"))
     ctx.record_output(last_output or body, last_line=not last_output)
-    rc = write_report(ctx, body, rc, ui)
+    rc = write_report(ctx, body, rc, ui, "sqlite" if report_text else "stdout")
     return rc, st["steps"], ""
 
 
@@ -2893,9 +2937,11 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("-r", "--resume", default=None, metavar="SID", help="Resume an existing session (Pi also accepts a JSONL path)")
     mode.add_argument("--fork", default=None, metavar="SID", help="Fork an existing session (Pi also accepts a JSONL path)")
     mode.add_argument("--review", action="store_true", help="Review mode / review default model")
+    ap.add_argument("--strict-read-only", action="store_true",
+                    help="Require --review or a diff target, Codex sandbox or Pi read tools, and external outputs")
     target = ap.add_mutually_exclusive_group()
-    target.add_argument("--base", default="", help="Codex: review diff against base branch (implies --review)")
-    target.add_argument("--commit", default="", help="Codex: review a specific commit SHA (implies --review)")
+    target.add_argument("--base", help="Codex: review diff against base branch (implies --review)")
+    target.add_argument("--commit", help="Codex: review a specific commit SHA (implies --review)")
     target.add_argument("--uncommitted", action="store_true", help="Codex: review uncommitted changes (implies --review)")
     ap.add_argument("--skip-git-repo-check", action="store_true", help="Codex: allow running outside a Git repository")
     user_config = ap.add_mutually_exclusive_group()
@@ -3323,15 +3369,18 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
 
 def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
     has_progress = bool(ctx.work_started or steps or ctx.sid)
+    protected = ctx.review_protection in ("sandbox", "tools")
     if (not ctx.canceled and not ctx.timed_out and not ctx.include_user_config
-            and ctx.backend in ISOLATED_BACKENDS and (ctx.is_review or not has_progress)
+            and ctx.backend in ISOLATED_BACKENDS and (protected or not has_progress)
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return "当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试"
     if (ctx.backend in ("pi", "opencode") and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return f"检查 {ctx.title} 所选模型的提供商认证和连接后再继续"
-    if not ctx.is_review and has_progress:
+    if not protected and has_progress:
         action = "先检查工作区改动和失败原因"
+        if ctx.is_review:
+            return action + "，确认安全后再重新评审"
         if ctx.sid and not ctx.a.ephemeral:
             return action + "，再决定是否用 --resume 继续"
         return action + "，确认已完成的步骤后再继续"
@@ -3384,11 +3433,38 @@ def write_failure(ctx: Ctx, rc: int, state: str, steps: int, elapsed: str, actio
         return False
 
 
+def write_result(ctx: Ctx, ui: UI, rc: int, steps: int) -> None:
+    # Only controlled labels and counts. Never copy prompts, errors, paths or session IDs.
+    status = "canceled" if ctx.canceled else "timeout" if ctx.timed_out else "failed" if rc else "success"
+    kind = ctx.failure_kind
+    if ctx.canceled or ctx.timed_out:
+        kind = status
+    elif ctx.missing_bin:
+        kind = "missing_binary"
+    elif rc and not kind:
+        kind = "backend_error"
+    effort = ctx.effort or None
+    if effort and effort not in (*PI_EFFORTS, "none", "ultra", "persistent"):
+        effort = "other"
+    record = {
+        "backend": ctx.backend, "mode": ctx.mode, "effort": effort,
+        "review_protection": ctx.review_protection, "status": status, "exit_code": rc,
+        "failure_kind": kind, "steps": steps, "elapsed_seconds": round(time.monotonic() - ui.t0, 3),
+        "work_started": bool(ctx.work_started or steps or rc == 0),
+        "session_confirmed": bool(ctx.sid and not ctx.a.ephemeral),
+        "report_complete": rc == 0, "report_source": ctx.report_source,
+    }
+    write_private_text(ctx.result_file, json.dumps(record, indent=2) + "\n")
+
+
 def finish_run(ctx: Ctx, ui: UI, rc: int, steps: int = 0, cost: str = "") -> int:
     if ctx.canceled:
         rc = 128 + ctx.cancel_sig
     elif ctx.timed_out:
         rc = 124
+    elif not rc and ctx.report_source in (None, "partial"):
+        ctx.failure_kind = "missing_report"
+        rc = 1
     try:
         # The checkout or its output directory may have been cleaned by the worker.
         ctx.out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -3396,6 +3472,11 @@ def finish_run(ctx: Ctx, ui: UI, rc: int, steps: int = 0, cost: str = "") -> int
             ctx.record_session(ctx.sid)
     except OSError as exc:
         log_error(ctx, f"❌ 无法恢复运行记录: {exc}")
+    try:
+        write_result(ctx, ui, rc, steps)
+    except OSError as exc:
+        log_error(ctx, f"❌ 无法写入运行结果 {ctx.result_file}: {exc}")
+        rc = rc or 2
     elapsed = ui.elapsed()
     if ui.has_body:
         safe_print(RULE_LINE)
@@ -3431,7 +3512,18 @@ def main() -> int:
     args = ap.parse_intermixed_args()
     cfg_path, config = load_local_config(ap)
     allowed, allowed_source = allowed_backends(ap, cfg_path, config)
+    if args.include_user_config is False and args.backend and args.backend not in ISOLATED_BACKENDS:
+        ap.error(f"{args.backend} backend does not support --ignore-user-config")
+    if args.effort is not None and args.backend in ("kimi", "devin"):
+        ap.error(f"{args.backend} backend does not support -e/--effort")
+    if args.skip_git_repo_check and args.backend != "codex":
+        ap.error("--skip-git-repo-check is only supported by the codex backend")
+    for flag, value in (("--base", args.base), ("--commit", args.commit)):
+        if value is not None and not value.strip():
+            ap.error(f"{flag} requires a non-empty review target")
     if args.doctor:
+        if args.strict_read_only:
+            ap.error("--strict-read-only is for reviews, not --doctor")
         if args.prompt:
             ap.error("--doctor does not accept a prompt")
         return run_doctor(ap, args, cfg_path, config, allowed)
@@ -3447,7 +3539,7 @@ def main() -> int:
     if args.fork is not None and not args.fork.strip():
         ap.error("--fork requires a non-empty session ID")
 
-    fixed_review_target = bool(args.base or args.commit or args.uncommitted)
+    fixed_review_target = args.base is not None or args.commit is not None or args.uncommitted
     if fixed_review_target and args.backend != "codex":
         ap.error("--base/--commit/--uncommitted are only supported by the codex backend; pass a read-only git diff prompt via stdin instead")
     if (args.resume is not None or args.fork is not None) and fixed_review_target:
@@ -3471,6 +3563,11 @@ def main() -> int:
             ap.error("opencode backend --effort cannot be combined with a #variant in --model")
 
     is_review = bool(args.review or fixed_review_target)
+    if args.strict_read_only:
+        if not is_review:
+            ap.error("--strict-read-only requires --review, --base, --commit or --uncommitted")
+        if REVIEW_PROTECTION[args.backend] == "prompt":
+            ap.error(f"{args.backend} has prompt-only review protection; --strict-read-only requires codex or pi")
 
     prompt_text = args.prompt
     if not prompt_text and not sys.stdin.isatty():
@@ -3484,7 +3581,7 @@ def main() -> int:
             "--base/--commit/--uncommitted do not accept a prompt; "
             "drop the target flag and state the diff scope in your --review prompt for a custom read-only review"
         )
-    if not prompt_text.strip() and not fixed_review_target and not (args.backend == "codex" and is_review):
+    if not prompt_text.strip() and not fixed_review_target:
         ap.error("Prompt is required")
 
     try:
@@ -3510,15 +3607,13 @@ def main() -> int:
         except OSError as exc:
             msg = f"❌ 无法准备输出报告路径 {ctx.out_file}: {exc}"
     if msg:
+        ctx.failure_kind = "preflight"
         log_error(ctx, msg, mode="w")
         return finish_run(ctx, ui, 2)
 
-    if args.resume is not None:
-        mode_label = f"resume:{args.resume[:8]}"
-    elif args.fork is not None:
-        mode_label = f"fork:{args.fork[:8]}"
-    else:
-        mode_label = "review" if is_review else "exec"
+    mode_label = ctx.mode
+    if args.resume or args.fork:
+        mode_label += f":{(args.resume or args.fork)[:8]}"
 
     meta_parts = []
     if ctx.effort:
@@ -3527,6 +3622,8 @@ def main() -> int:
         meta_parts.append(args.tier)
     if mode_label != "exec":
         meta_parts.append(mode_label)
+    if ctx.review_protection:
+        meta_parts.append(ctx.review_protection)
 
     model_display = ctx.model or "default"
     if meta_parts:
@@ -3563,9 +3660,12 @@ def main() -> int:
             ctx.events_file.write_text("", encoding="utf-8")
         except OSError as clear_exc:
             log_error(ctx, f"❌ 无法清空事件日志 {ctx.events_file}: {clear_exc}")
-        write_report(ctx, "", rc, ui)
-    except OSError as exc:
-        log_error(ctx, f"❌ 运行失败: {exc}")
+        write_report(ctx, "", rc, ui, "partial")
+    except Exception as exc:
+        # Always finalize the run, including errors while draining an unterminated event.
+        ctx.failure_kind = "runner_error"
+        ctx.record_status(f"运行失败 ({type(exc).__name__})", error=True)
+        log_error(ctx, f"❌ {ctx.last_status}: {exc}")
     return finish_run(ctx, ui, rc, steps, cost)
 
 

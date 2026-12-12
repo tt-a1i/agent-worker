@@ -192,6 +192,12 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "Final report body")
         self.assertEqual(self.read(outdir, "sid").strip(), "th-123")
+        info = json.loads(self.read(outdir, "result.json"))
+        self.assertEqual(info["effort"], "medium")
+        self.assertEqual(info["steps"], 2)
+        self.assertIsNone(info["review_protection"])
+        self.assertTrue(info["session_confirmed"])
+        self.assertNotIn("th-123", self.read(outdir, "result.json"))
         header, top, first, sub, bottom, summary, report = proc.stdout.splitlines()
         self.assertEqual(header, "🚀 Codex · default (medium) · repo")
         self.assertEqual(top, "─" * 50)
@@ -207,7 +213,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(list(outdir.glob(".out.stage.*")), [])
 
     def test_codex_auto_detects_custom_provider_or_base_url(self):
-        mock = self.write_mock("codex", "pass\n")
+        mock = self.write_mock("codex", 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))')
         argv_file = self.dir / "argv.json"
         config = self.codex_home / "config.toml"
         for source, label, thinking in (
@@ -231,7 +237,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertNotIn("relay.example", proc.stdout)
 
     def test_codex_ignores_default_nested_or_malformed_provider_settings(self):
-        mock = self.write_mock("codex", "pass\n")
+        mock = self.write_mock("codex", 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))')
         argv_file = self.dir / "argv.json"
         for source in (
             'model_provider = "OpEnAI"\nopenai_base_url = ""\n',
@@ -247,7 +253,7 @@ class WorkerTests(unittest.TestCase):
 
     def test_codex_user_config_precedence(self):
         (self.codex_home / "config.toml").write_text('model_provider = "magpie"\n', encoding="utf-8")
-        mock = self.write_mock("codex", "pass\n")
+        mock = self.write_mock("codex", 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))')
         argv_file = self.dir / "argv.json"
         config = self.dir / "config.json"
         for setting, env_value, flags, isolated, auto in (
@@ -291,13 +297,16 @@ class WorkerTests(unittest.TestCase):
         """)
         for target in (("--base", "main"), ("--commit", "abc123"), ("--uncommitted",)):
             with self.subTest(target=target):
-                proc, outdir = self.run_cli("codex", mock, "--review", *target, env_extra={"MOCK_ARGV": str(argv_file)})
+                proc, outdir = self.run_cli("codex", mock, "--strict-read-only", *target, env_extra={"MOCK_ARGV": str(argv_file)})
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.read(outdir, "out.md"), "native review")
                 self.assertEqual(self.read(outdir, "sid").strip(), "native-sid")
-                self.assertIn("🚀 Codex · default (high · review)", proc.stdout)
+                self.assertIn("🚀 Codex · default (high · review · sandbox)", proc.stdout)
                 argv = json.loads(argv_file.read_text())
                 self.assertIn("review", argv)
+                self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+                self.assertEqual(argv[argv.index("approval_policy=never") - 1], "-c")
+                self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
                 self.assertEqual(argv[-len(target):], list(target))
                 self.assertNotIn("-", argv)
 
@@ -314,9 +323,27 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("review", argv)
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
-        self.assertIn("approval_policy=never", argv)
+        self.assertEqual(argv[argv.index("approval_policy=never") - 1], "-c")
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertIn("model_reasoning_effort=high", argv)
+
+    def test_codex_strict_review_keeps_sandbox_with_custom_provider(self):
+        (self.codex_home / "config.toml").write_text('model_provider = "relay"\n', encoding="utf-8")
+        argv_file = self.path("argv")
+        mock = self.write_mock("codex", """
+            print(json.dumps({"type": "thread.started", "thread_id": "private-id"}))
+            print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))
+        """)
+        proc, outdir = self.run_cli("codex", mock, "--review", "--strict-read-only", "--ephemeral",
+                                    prompt="check", env_extra={"MOCK_ARGV": str(argv_file)})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
+        self.assertNotIn("--ignore-user-config", argv)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        self.assertEqual([v for v in argv if v.startswith("approval_policy=")], ["approval_policy=never"])
+        self.assertFalse((outdir / "sid").exists())
+        self.assertFalse(json.loads(self.read(outdir, "result.json"))["session_confirmed"])
 
     def test_review_then_resume_uses_confirmed_sid_and_switches_prompt_on_all_backends(self):
         review_hint_en = "This is a read-only review."
@@ -360,8 +387,10 @@ class WorkerTests(unittest.TestCase):
                             ])
                     elif backend == "codex":
                         print(json.dumps({{"type": "thread.started", "thread_id": sid}}))
+                        print(json.dumps({{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}}))
                     elif backend == "kimi":
                         print(json.dumps({{"type": "session.resume_hint", "role": "meta", "session_id": sid}}))
+                        print(json.dumps({{"role":"assistant","content":"ok"}}))
                     elif backend == "minimax":
                         print(json.dumps({{"type": "session.started", "sessionId": sid}}))
                         print(json.dumps({{"type": "exec.completed", "sessionId": sid, "result": {{"status": "succeeded", "sessionId": sid, "output": "ok"}}}}))
@@ -429,8 +458,10 @@ class WorkerTests(unittest.TestCase):
                     fh.write(prompt)
                 if backend == "codex":
                     print(json.dumps({{"type": "thread.started", "thread_id": "t1"}}))
+                    print(json.dumps({{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}}))
                 elif backend == "kimi":
                     print(json.dumps({{"type": "session.resume_hint", "role": "meta", "session_id": "k1"}}))
+                    print(json.dumps({{"role":"assistant","content":"ok"}}))
                 elif backend == "minimax":
                     print(json.dumps({{"type": "exec.completed", "sessionId": "m1", "result": {{"status": "succeeded", "sessionId": "m1", "output": "ok"}}}}))
                 else:
@@ -725,11 +756,13 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("claude", mock, "--timeout", "0.4", prompt="go", timeout=6)
         self.assertEqual(proc.returncode, 124, proc.stderr)
         self.assertIn("超时 (exit 124)", proc.stdout)
+        self.assertEqual(json.loads(self.read(outdir, "result.json"))["status"], "timeout")
         self.assertIn("超时: 是", self.read(outdir, "failure.md"))
         mock = self.write_mock("claude", "sys.exit(124)\n")
         proc, outdir = self.run_cli("claude", mock, "--timeout", "10", prompt="go")
         self.assertEqual(proc.returncode, 124, proc.stderr)
         self.assertIn("失败 (exit 124)", proc.stdout)
+        self.assertEqual(json.loads(self.read(outdir, "result.json"))["status"], "failed")
         self.assertIn("超时: 否", self.read(outdir, "failure.md"))
 
     def test_timeout_rejects_nonpositive_and_nonfinite_values(self):
@@ -778,8 +811,9 @@ class WorkerTests(unittest.TestCase):
         (outdir / "out.md").write_text("STALE REPORT", encoding="utf-8")
         mock = self.write_mock("codex", "pass\n")
         proc, _ = self.run_cli("codex", mock, prompt="x", outdir=outdir)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotEqual(self.read(outdir, "out.md"), "STALE REPORT")
+        self.assertEqual(proc.returncode, 1, proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "")
+        self.assertIn("非空最终报告", self.read(outdir, "failure.md"))
 
     # ----------------------------------------------------------------- claude
 
@@ -817,7 +851,7 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, _ = self.run_cli("claude", mock, "--review", prompt="review", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("🚀 Claude · opus (high · review)", proc.stdout)
+        self.assertIn("🚀 Claude · opus (high · review · prompt)", proc.stdout)
         argv = json.loads(argv_file.read_text())
         self.assertEqual(argv[argv.index("--model") + 1], "opus")
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
@@ -836,7 +870,7 @@ class WorkerTests(unittest.TestCase):
         argv_file = self.dir / "claude-argv.json"
         config = self.dir / "config.json"
         config.write_text(json.dumps({"allowed_backends": ["codex"], "include_user_config": ["claude"]}), encoding="utf-8")
-        mock = self.write_mock("claude", "pass\n")
+        mock = self.write_mock("claude", 'print(json.dumps({"type":"result","result":"ok"}))')
         proc, _ = self.run_cli("claude", mock, prompt="go", env_extra={
             "MOCK_ARGV": str(argv_file), "AGENT_WORKER_CONFIG": str(config), "AGENT_WORKER_ALLOWED": "claude",
         })
@@ -889,7 +923,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "review ok")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-q")
-        self.assertIn("🚀 Qoder · Step-5 (high · review)", proc.stdout)
+        self.assertIn("🚀 Qoder · Step-5 (high · review · prompt)", proc.stdout)
         self.assertIn("1.25 credits", proc.stdout)
         self.assertIn("🧪", proc.stdout)
         argv = json.loads(argv_file.read_text())
@@ -1149,7 +1183,7 @@ class WorkerTests(unittest.TestCase):
         env = {"PI_CODING_AGENT_DIR": "../custom-agent", "PI_CODING_AGENT_SESSION_DIR": "custom-sessions"}
         env.update(dict.fromkeys(("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"),
                                  "parent-marker"))
-        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", "--ignore-user-config",
+        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", "--strict-read-only",
                                     prompt="Read this change", env_extra=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "reviewed")
@@ -1459,7 +1493,7 @@ class WorkerTests(unittest.TestCase):
         """)
         report = self.path("custom-report.md")
         proc, outdir = self.run_cli(
-            "opencode", mock, "--thinking", "on", "--ignore-user-config", "-o", str(report),
+            "opencode", mock, "--thinking", "on", "-o", str(report),
             stdin_text="当前任务\n" + "长" * 40_000,
             env_extra={"MOCK_REPO": os.path.realpath(self.repo), "OPENCODE_CONFIG": "custom-config",
                        "OPENCODE_CONFIG_CONTENT": "custom-content", "OPENCODE": "1",
@@ -1718,7 +1752,7 @@ class WorkerTests(unittest.TestCase):
             assert sys.argv[1:] == ["--version"], sys.argv
             print("2.4.6")
         """)
-        proc = self.run_argv("opencode", mock, ["--doctor", "--ignore-user-config"])
+        proc = self.run_argv("opencode", mock, ["--doctor"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("· 2.4.6", proc.stdout)
 
@@ -1744,7 +1778,7 @@ class WorkerTests(unittest.TestCase):
         """)
         for binary in (mock, self.path("missing-opencode")):
             with self.subTest(binary=binary):
-                proc = self.run_argv("opencode", binary, ["--doctor", "--ignore-user-config"], env_extra={
+                proc = self.run_argv("opencode", binary, ["--doctor"], env_extra={
                     "OPENCODE": "1", "OPENCODE_SESSION_ID": "parent-session",
                     "OPENCODE_CONFIG": "custom-config", "OPENCODE_CONFIG_CONTENT": "custom-content",
                 })
@@ -1820,7 +1854,7 @@ class WorkerTests(unittest.TestCase):
         """)
         proc_ok, out_ok = self.run_cli("minimax", mock_ok, "--review", prompt="review this")
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-        self.assertIn("(high · review)", proc_ok.stdout)
+        self.assertIn("(high · review · prompt)", proc_ok.stdout)
         self.assertEqual(self.read(out_ok, "out.md"), "Fallback final text")
 
         # Non-succeeded exec.completed fails even on exit 0 and records delta excerpt in failure.md
@@ -1910,6 +1944,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((outdir / "out.md").read_bytes(), b"DB answer\nsecond line")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-devin")
+        self.assertEqual(json.loads(self.read(outdir, "result.json"))["report_source"], "sqlite")
         events = self.read(outdir, "events.jsonl")
         self.assertIn("a.py", events)
         self.assertIn("b.py", events)
@@ -2293,7 +2328,7 @@ class WorkerTests(unittest.TestCase):
         mock = self.write_mock("claude", f"""
             p = subprocess.Popen([sys.executable, "-c", {grandchild!r}], stdout=sys.stdout)
             open({str(pid_file)!r}, "w").write(str(p.pid))
-            sys.stdout.write("leader done")
+            sys.stdout.write(json.dumps({{"type": "result", "result": "leader done"}}))
             sys.stdout.flush()
         """)
         start = time.monotonic()
@@ -2352,6 +2387,7 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(self.read(outdir, "exit"), "143\n")
             self.assertIn("❌ 已取消 (exit 143) · 0 步", stdout)
             self.assertIn("状态: 已取消", self.read(outdir, "failure.md"))
+            self.assertEqual(json.loads(self.read(outdir, "result.json"))["status"], "canceled")
             self.assertIn(f"      │    日志: {outdir / 'stderr.log'}", stdout)
             self.assert_pid_reaped(int(pid_file.read_text()))
             reaped = True
@@ -2425,6 +2461,211 @@ class WorkerTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "intermixed ok")
+
+    def test_review_and_result_contract_on_all_backends(self):
+        answer = "private answer"
+        result = {"type": "result", "result": answer}
+        for backend, protection, source, events in (
+            ("codex", "sandbox", "agent_message", [
+                {"type": "item.completed", "item": {"type": "agent_message", "phase": "final_answer", "text": answer}},
+                {"type": "turn.completed"}]),
+            ("claude", "prompt", "result", [result]),
+            ("qoder", "prompt", "result", [result]),
+            ("kimi", "prompt", "assistant", [{"role": "assistant", "content": answer}]),
+            ("minimax", "prompt", "exec.completed", [
+                {"type": "exec.completed", "result": {"status": "succeeded", "output": answer}}]),
+            ("pi", "tools", "message_end", [
+                {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": answer}}]),
+            ("opencode", "prompt", "step_finish", [
+                {"type": "text", "part": {"text": answer}}, {"type": "step_finish", "part": {"reason": "stop"}}]),
+            ("devin", "prompt", "stdout", []),
+        ):
+            stream = "\n".join(map(json.dumps, events)) if events else answer
+            mock = self.write_mock(backend, f"""
+                sys.stdin.read()
+                sys.stderr.write("private stderr")
+                sys.stdout.write(os.environ["MOCK_STREAM"])
+            """)
+            for success in (True, False):
+                with self.subTest(backend=backend, success=success):
+                    flags = ["--review"] if protection == "prompt" else ["--review", "--strict-read-only"]
+                    proc, outdir = self.run_cli(backend, mock, *flags, prompt="private task",
+                                                env_extra={"MOCK_STREAM": stream if success else " \t\n"})
+                    self.assertEqual(proc.returncode, 0 if success else 1, proc.stdout + proc.stderr)
+                    self.assertIn("review · " + protection, proc.stdout)
+                    raw = self.read(outdir, "result.json")
+                    self.assertNotIn("private", raw)
+                    self.assertNotIn(str(self.repo), raw)
+                    info = json.loads(raw)
+                    self.assertEqual(info["backend"], backend)
+                    self.assertEqual(info["mode"], "review")
+                    self.assertEqual(info["review_protection"], protection)
+                    self.assertEqual(info["exit_code"], int(self.read(outdir, "exit")))
+                    self.assertEqual(info["exit_code"], proc.returncode)
+                    self.assertEqual(info["status"], "success" if success else "failed")
+                    self.assertEqual(info["failure_kind"], None if success else "missing_report")
+                    self.assertEqual(info["steps"], 0)
+                    self.assertGreaterEqual(info["elapsed_seconds"], 0)
+                    self.assertEqual(info["work_started"], success)
+                    self.assertFalse(info["session_confirmed"])
+                    self.assertFalse((outdir / "sid").exists())
+                    self.assertEqual(info["report_complete"], success)
+                    self.assertEqual(info["report_source"], source if success else None)
+                    self.assertEqual(self.read(outdir, "out.md").strip(), answer if success else "")
+                    self.assertEqual((outdir / "failure.md").exists(), not success)
+
+    def test_review_targets_and_unsupported_options_fail_before_launch(self):
+        cases = [("codex", ["--strict-read-only"], "requires --review")]
+        for flag in ("--base", "--commit"):
+            cases.extend(("codex", [flag, value], "non-empty") for value in ("", " \t"))
+        for backend in ("claude", "qoder", "kimi", "devin", "minimax", "opencode", "pi"):
+            cases.append((backend, ["--skip-git-repo-check"], "--skip-git-repo-check"))
+            if backend != "pi":
+                cases.append((backend, ["--strict-read-only", "--review"], "prompt-only"))
+            if backend not in ("claude", "qoder"):
+                cases.append((backend, ["--ignore-user-config"], "--ignore-user-config"))
+            if backend in ("kimi", "devin"):
+                cases.append((backend, ["-e", "high"], "--effort"))
+        for backend, options, detail in cases:
+            with self.subTest(backend=backend, options=options):
+                proc, outdir = self.run_cli(backend, self.dir / "missing", *options, prompt="inspect")
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(detail, proc.stderr)
+                self.assertFalse(outdir.exists())
+
+    def test_strict_review_checks_checkout_before_output_mutations(self):
+        (self.repo / ".git").mkdir()
+        subdir = self.repo / "src"
+        subdir.mkdir()
+        (self.repo / "sid").write_text("do not delete", encoding="utf-8")
+        outside = self.dir / "external"
+        for outdir, extra in ((self.repo, []), (self.repo / "new", []),
+                              (outside, ["-o", str(self.repo / "nested" / "report.md")])):
+            with self.subTest(outdir=outdir):
+                proc, _ = self.run_cli("codex", self.dir / "missing", "--uncommitted", "--strict-read-only",
+                                       *extra, repo=subdir, outdir=outdir)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("outside the checkout", proc.stderr)
+                self.assertEqual(self.read(self.repo, "sid"), "do not delete")
+                self.assertEqual({p.name for p in self.repo.iterdir()}, {".git", "src", "sid"})
+                self.assertFalse(outside.exists())
+
+    @unittest.skipIf(os.name == "nt", "symlink privileges vary on Windows")
+    def test_strict_review_rejects_links_into_checkout(self):
+        link = self.dir / "alias"
+        link.symlink_to(self.repo, target_is_directory=True)
+        for output in ("events.jsonl", "out.md"):
+            outdir = self.path("external")
+            outdir.mkdir()
+            (outdir / output).symlink_to(self.repo / "protected")
+            for directory in (outdir, link / "new"):
+                proc, _ = self.run_cli("pi", self.dir / "missing", "--strict-read-only", "--review",
+                                       prompt="review", outdir=directory)
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("outside the checkout", proc.stderr)
+                self.assertEqual(list(self.repo.iterdir()), [])
+
+    def test_prompt_review_with_progress_does_not_recommend_direct_retry(self):
+        for backend in ("claude", "qoder"):
+            mock = self.write_mock(backend, """
+                print(json.dumps({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "name": "Bash", "id": "one"}]}}))
+                print(json.dumps({"type": "result", "is_error": True, "result": "HTTP 401"}))
+            """)
+            proc, outdir = self.run_cli(backend, mock, "--review", prompt="go")
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            failure = self.read(outdir, "failure.md")
+            self.assertIn("先检查工作区改动", failure)
+            self.assertNotIn("--include-user-config", proc.stdout + failure)
+
+    def test_progress_is_only_partial_output(self):
+        text = "still checking"
+        note = {"type": "item.completed", "item": {"type": "agent_message", "text": text}}
+        tool = {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+            {"type": "text", "text": text}, {"type": "tool_use", "name": "Read"}]}}
+        for backend, events in (
+            ("codex", [{"type": "item.completed", "item": {**note["item"], "phase": "commentary"}},
+                       {"type": "turn.completed"}]),
+            ("codex", [note, {"type": "item.started", "item": {"type": "command_execution"}}]),
+            ("claude", [tool]), ("qoder", [tool, {"type": "result", "result": " "}]),
+            ("kimi", [{"role": "assistant", "content": "stale"},
+                      {"role": "assistant", "content": text, "tool_calls": [{"id": "tool"}]}]),
+            ("minimax", [note, {"type": "turn.completed"}]),
+        ):
+            with self.subTest(backend=backend, events=events):
+                mock = self.write_mock(backend, f"for event in {events!r}: print(json.dumps(event))")
+                proc, outdir = self.run_cli(backend, mock, prompt="go")
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(text, self.read(outdir, "failure.md"))
+                self.assertEqual(self.read(outdir, "out.md"), text)
+                info = json.loads(self.read(outdir, "result.json"))
+                self.assertEqual(info["report_source"], "partial")
+                self.assertFalse(info["report_complete"])
+                self.assertEqual(info["failure_kind"], "missing_report")
+
+    def test_stage_priority_blank_fallback_and_unrecovered_error(self):
+        for backend, final in (
+            ("codex", {"type": "item.completed", "item": {"type": "agent_message", "text": "legacy"}}),
+            ("minimax", {"type": "exec.completed", "result": {"status": "succeeded", "output": "legacy"}}),
+        ):
+            mock = self.write_mock(backend, f"""
+                with open(sys.argv[sys.argv.index("-o")+1], "w", encoding="utf-8") as fh:
+                    fh.write(os.environ["STAGE"])
+                print(json.dumps({final!r}))
+                if os.environ["FAIL"] == "1":
+                    print(json.dumps({{"type": "error", "message": "private error"}}))
+            """)
+            for stage, fail in (("stage", False), (" \n\t", False), ("stage", True)):
+                with self.subTest(backend=backend, stage=stage, fail=fail):
+                    proc, outdir = self.run_cli(backend, mock, prompt="go",
+                                                env_extra={"STAGE": stage, "FAIL": str(int(fail))})
+                    self.assertEqual(proc.returncode, int(fail), proc.stdout + proc.stderr)
+                    self.assertEqual(self.read(outdir, "out.md"), stage.strip() or "legacy")
+                    self.assertEqual(list(outdir.glob(".out.stage.*")), [])
+                    info = json.loads(self.read(outdir, "result.json"))
+                    self.assertEqual(info["report_complete"], not fail)
+                    if stage.strip():
+                        self.assertEqual(info["report_source"], "stage")
+                    self.assertNotIn("private error", self.read(outdir, "result.json"))
+
+    def test_unconfirmed_session_ids_not_published(self):
+        for backend, event in (
+            ("kimi", {"role": "error", "message": "unknown session"}),
+            ("minimax", {"type": "error", "sessionId": "unknown", "message": "not found"}),
+            ("claude", {"type": "result", "result": "done"}),
+            ("qoder", {"type": "assistant", "message": {"stop_reason": "end_turn",
+                                                        "content": [{"type": "text", "text": "done"}]}}),
+        ):
+            mock = self.write_mock(backend, f"print(json.dumps({event!r}))")
+            with self.subTest(backend=backend):
+                resume = backend in ("kimi", "minimax")
+                args = ["--resume", "unknown"] if resume else []
+                proc, outdir = self.run_cli(backend, mock, *args, prompt="go")
+                self.assertEqual(proc.returncode, int(resume), proc.stdout + proc.stderr)
+                self.assertFalse((outdir / "sid").exists())
+                info = json.loads(self.read(outdir, "result.json"))
+                self.assertFalse(info["session_confirmed"])
+                self.assertEqual(info["mode"], "resume" if resume else "exec")
+
+    def test_invalid_event_fails_and_finalizes_even_without_trailing_newline(self):
+        for backend, event in (("codex", {"type": "item.started", "item": "bad"}),
+                               ("claude", {"type": "assistant", "message": ["bad"]}),
+                               ("minimax", {"type": "exec.completed", "result": "bad"})):
+            for newline in ("", "\n"):
+                with self.subTest(backend=backend, newline=newline):
+                    mock = self.write_mock(backend, f"""
+                        if "-o" in sys.argv:
+                            with open(sys.argv[sys.argv.index("-o")+1], "w") as fh:
+                                fh.write("partial")
+                        sys.stdout.write(json.dumps({event!r}) + {newline!r})
+                    """)
+                    proc, outdir = self.run_cli(backend, mock, prompt="go")
+                    self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertIn("事件格式异常", self.read(outdir, "failure.md"))
+                    self.assertEqual(self.read(outdir, "exit"), "1\n")
+                    self.assertEqual(list(outdir.glob(".out.stage.*")), [])
+                    self.assertEqual(json.loads(self.read(outdir, "result.json"))["failure_kind"], "invalid_event")
 
     def test_review_target_mutex(self):
         missing = self.dir / "missing"
@@ -2503,13 +2744,14 @@ class WorkerTests(unittest.TestCase):
         missing = self.dir / "definitely-not-here"
         outdir = self.path("reused")
         outdir.mkdir()
-        for name in ("events.jsonl", "out.md", "failure.md"):
+        for name in ("events.jsonl", "out.md", "failure.md", "result.json"):
             (outdir / name).write_text("stale run data", encoding="utf-8")
 
         proc, _ = self.run_cli("claude", missing, prompt="x", outdir=outdir)
         self.assertEqual(proc.returncode, 127, proc.stderr)
         self.assertIn("找不到可执行文件", proc.stderr)
         self.assertEqual(self.read(outdir, "exit").strip(), "127")
+        self.assertEqual(json.loads(self.read(outdir, "result.json"))["failure_kind"], "missing_binary")
         self.assertIn("找不到可执行文件", self.read(outdir, "stderr.log"))
         self.assertEqual(self.read(outdir, "events.jsonl"), "")
         self.assertEqual(self.read(outdir, "out.md"), "")
@@ -2647,7 +2889,8 @@ class WorkerTests(unittest.TestCase):
         argv_file = self.dir / "argv"
         mock = self.write_mock("codex", "pass")
         for flag, path in (("-o", failure), ("--out-file", hardlink), ("--output", outdir / "sid"),
-                           ("-o", outdir / "events.jsonl"), ("-o", outdir / "stderr.log"), ("-o", outdir / "EXIT")):
+                           ("-o", outdir / "events.jsonl"), ("-o", outdir / "stderr.log"), ("-o", outdir / "EXIT"),
+                           ("-o", outdir / "result.json"), ("--output", outdir / "RESULT.JSON")):
             with self.subTest(flag=flag, path=path):
                 proc, _ = self.run_cli("codex", mock, flag, str(path), outdir=outdir, prompt="go",
                                        env_extra={"MOCK_ARGV": str(argv_file)})
@@ -2681,6 +2924,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.read(outdir, "exit"), "2\n")
         self.assertIn("无法写入报告", self.read(outdir, "stderr.log"))
         self.assertIn("❌ 失败 (exit 2)", proc.stdout)
+        self.assertEqual(json.loads(self.read(outdir, "result.json"))["failure_kind"], "report_write")
 
     def test_prompt_file_cleaned_when_events_open_fails(self):
         for backend, prompt in (("devin", "go"), ("kimi", "x" * 97_000)):
@@ -3279,6 +3523,33 @@ class RunnerUnitTests(unittest.TestCase):
         sink.finish()
         self.assertEqual(lines, ["测🚀"])
 
+    def test_finish_error_reaches_runner_and_restores_signal_handlers(self):
+        worker = self.worker
+        previous = signal.getsignal(signal.SIGINT)
+        with tempfile.TemporaryDirectory() as temp:
+            ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
+            sink = worker.RawSink()
+            with patch.object(sink, "finish", side_effect=ValueError("damaged final event")):
+                with self.assertRaisesRegex(ValueError, "damaged final event"):
+                    worker.execute(ctx, [sys.executable, "-c", "pass"], sink=sink, timeout=5)
+            self.assertIs(signal.getsignal(signal.SIGINT), previous)
+
+    def test_runner_exception_writes_failure_and_result(self):
+        worker = self.worker
+        with tempfile.TemporaryDirectory() as temp:
+            outdir = pathlib.Path(temp) / "run"
+            argv = [str(SCRIPT), "codex", "-d", str(outdir), "inspect"]
+            with patch.object(sys, "argv", argv), patch.dict(os.environ, {
+                "AGENT_WORKER_CONFIG": "", "AGENT_WORKER_ALLOWED": "*", "AGENT_WORKER_INCLUDE_USER_CONFIG": "",
+            }), patch.object(worker, "run_codex", side_effect=AttributeError("private error")), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(worker.main(), 2)
+            self.assertIn("AttributeError", (outdir / "failure.md").read_text(encoding="utf-8"))
+            self.assertEqual((outdir / "exit").read_text(encoding="utf-8"), "2\n")
+            raw = (outdir / "result.json").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(raw)["failure_kind"], "runner_error")
+            self.assertNotIn("private error", raw)
+
     def test_threaded_execute_drains_after_leader_exit_and_runs_callbacks(self):
         worker = self.worker
         with tempfile.TemporaryDirectory() as temp, patch.object(worker, "_SelectorPipe", worker._ThreadedPipe):
@@ -3602,6 +3873,7 @@ class RunnerUnitTests(unittest.TestCase):
                     captured["sys_file_exists_during_run"] = p.exists()
                     captured["sys_file_text"] = p.read_text(encoding="utf-8")
                     captured["sys_file_path"] = p
+                kwargs["sink"].feed(b'{"type":"exec.completed","result":{"status":"succeeded","output":"done"}}\n')
                 return 0
 
             with patch.object(worker, "WINDOWS", True), \
