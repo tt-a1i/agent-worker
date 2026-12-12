@@ -1344,7 +1344,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         cmd.append("--ignore-user-config")
     if custom_review:
         # Keep the reads in the resumable thread. Native review uses a separate reviewer.
-        cmd.extend(["--sandbox", "read-only"])
+        cmd.extend(["--sandbox", "read-only", "-c", "approval_policy=never"])
     else:
         cmd.append("--dangerously-bypass-approvals-and-sandbox")
     if a.skip_git_repo_check:
@@ -2884,7 +2884,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("-C", "-w", "--cd", "--cwd", dest="repo", default=".", help="Target repository / working directory")
     ap.add_argument("-d", "--out-dir", default="", help="Output directory (defaults to a new directory in the system temp folder)")
     ap.add_argument("-o", "--out-file", "--output", default="", help="Override final report path (defaults to <out-dir>/out.md)")
-    ap.add_argument("--timeout", type=positive_seconds, metavar="SECONDS", help="Time limit for the worker run")
+    ap.add_argument("--timeout", type=positive_seconds, metavar="SECONDS",
+                    help="Optional hard time limit in seconds (omit by default to avoid cutting active runs short)")
     ap.add_argument("-m", "--model", default="", help="Model (backend-aware defaults when omitted)")
     ap.add_argument("-e", "--effort", help="Reasoning effort (OpenCode requires -m without #variant)")
     ap.add_argument("--tier", default="default", help="Codex service_tier (keep default unless user explicitly asks)")

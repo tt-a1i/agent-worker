@@ -105,16 +105,16 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 
 | Backend | Routine | Review |
 | --- | --- | --- |
-| `codex` | Codex built-in default when `-m` is omitted (`-e medium`) | `-e high` (pass an explicit flagship `-m` for hard architecture/high-stakes review) |
+| `codex` | Codex built-in default when `-m` is omitted (currently flagship `gpt-6.3-astra`, `-e medium`) | `-e high` (pass `-m gpt-6.2-sol` when 500K context, lower quota, or `ultrafast` is preferred; reserve `-e ultra`/`-e persistent` for explicit requests) |
 | `claude` | `sonnet` (`-e medium`) | `opus` (`-e high`) |
 | `qoder` | `Step-5` (`-e medium`) | `Step-5` (`-e high`; pass `-m MiniMax-M4` for heavy/high-stakes tasks) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
-| `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`) |
+| `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and concurrent launches hitting a 0-step `exit 4` SQLite lock can be retried immediately) |
 | `pi` | Pi chooses the model and thinking level when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/id[:thinking]` and `-e` |
 | `opencode` | OpenCode chooses the model and variant when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/model[#variant]` |
 
-Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the user explicitly asks for it.
+Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the user explicitly asks for it (`ultrafast` is model-dependent, e.g. `gpt-6.2-sol`). The runner enforces **no default hard timeout**—omit `--timeout` on normal runs and rely on live progress/heartbeats instead of cutting active workers off mid-flight.
 
 ## Backend capability matrix
 

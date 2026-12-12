@@ -103,16 +103,16 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 
 | 后端 | 日常任务 | 评审任务 |
 | --- | --- | --- |
-| `codex` | 省略 `-m` 时使用本机 Codex 默认模型（`-e medium`） | `-e high`（高难度架构/高风险评审可显式指定旗舰 `-m`） |
+| `codex` | 省略 `-m` 时使用本机 Codex 默认模型（当前旗舰为 `gpt-6.3-astra`，`-e medium`） | `-e high`（需要 500K 大上下文、更省额度或 `ultrafast` 时可显式 `-m gpt-6.2-sol`；`-e ultra`/`-e persistent` 仅在明确要求时启用） |
 | `claude` | `sonnet`（`-e medium`） | `opus`（`-e high`） |
 | `qoder` | `Step-5`（`-e medium`） | `Step-5`（`-e high`，重型/高风险任务可显式 `-m MiniMax-M4`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
-| `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`） |
+| `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`；`xhigh` 耗时长，多路并发启动遇 0 步 `exit 4` SQLite 锁可直接重试） |
 | `pi` | 省略 `-m` 和 `-e` 时，由 Pi 选择模型和推理力度 | 沿用日常默认值，可用 `-m provider/id[:thinking]` 和 `-e` 覆盖 |
 | `opencode` | 省略 `-m` 和 `-e` 时，由 OpenCode 选择模型和 variant | 沿用日常默认值，可用 `-m provider/model[#variant]` 覆盖 |
 
-Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultrafast`，除非用户明确要求。
+Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultrafast`（且 `ultrafast` 仅部分模型如 `gpt-6.2-sol` 支持），除非用户明确要求。运行器默认**不设硬超时**，通常应省略 `--timeout` 让任务自然跑完（需要关注进度时用宿主后台通知巡检即可），避免紧超时在收尾阶段打断正在执行的 worker。
 
 ## 后端能力矩阵
 

@@ -314,6 +314,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("review", argv)
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        self.assertIn("approval_policy=never", argv)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertIn("model_reasoning_effort=high", argv)
 
