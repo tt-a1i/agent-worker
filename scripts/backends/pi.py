@@ -195,7 +195,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         elif etype == "tool_execution_end" and ev.get("toolCallId") in ctx.active_tests:
             ctx.active_tests.pop(ev["toolCallId"])
             if ev.get("isError"):
-                ui.sub("⚠️", "测试/检查未通过，继续处理…")
+                ui.sub("warn", "test failed, fixing...")
         elif etype == "auto_retry_end" and ev.get("success") is False:
             error = ev.get("finalError") or error or "Pi 重试失败"
         elif etype == "agent_settled" and ev.get("aborted"):
@@ -230,7 +230,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             error = "Pi 最终答复没有非空白文本"
     if error:
         ctx.record_status(str(error), error=True)
-        ui.status("⚠️", f"Pi 错误: {str(error)[:160]}")
+        ui.status("warn", f"Pi error: {error}")
         rc = rc or 1
     rc = write_report(ctx, final_text, rc, ui, "message_end")
     return rc, st["steps"], fmt_cost(total_cost, None)

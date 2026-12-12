@@ -13,7 +13,6 @@ import signal
 import sys
 import tempfile
 import time
-import unicodedata
 
 from scripts.config import BACKEND_SPECS, ISOLATED_BACKENDS, PI_EFFORTS, WINDOWS, resolve_model_effort
 
@@ -39,10 +38,7 @@ DEFAULT_WRITE_BOUNDARIES_EN = (
 ANSI_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\x1b?\Z)"
                      r"|(?:\x1b[P^_X]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?:\x1b\\|\x9c|\x1b?\Z)"
                      r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*(?:[@-~]|\Z)|\x1b[ -/]+(?:[0-~]|\Z)|\x1b(?:[@-Z\\-_]|\Z)")
-RULE_LINE = "─" * 50
-BODY_WIDTH = 58
-TIMELINE_RAIL = "      │"
-TOKEN_RE = re.compile(r"[A-Za-z0-9_./:@+-]+| +|[^A-Za-z0-9_./:@+-]")
+PROGRESS_LIMIT = 240
 WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "WriteFile")
 BASH_TOOLS = ("Bash", "Shell")
@@ -75,7 +71,7 @@ def fmt_elapsed(t0: float) -> str:
     hours, remaining_minutes = divmod(minutes, 60)
     if hours < 10:
         return f"{hours}h{remaining_minutes:02d}m"
-    return f"{min(hours, 99):02d}h+ "
+    return f"{min(hours, 99):02d}h+"
 
 
 CREDENTIAL_RE = re.compile(
@@ -96,9 +92,9 @@ def duration(seconds: float) -> str:
     return (f"{minutes}m" if minutes else "") + (f"{sec}s" if sec or not minutes else "")
 
 
-def safe_print(text: str = "") -> float:
+def safe_print(text: str) -> float:
     try:
-        print(redact(text), flush=True)
+        print(" ".join(redact(text).splitlines()), flush=True)
     except BrokenPipeError:
         pass
     return time.monotonic()
@@ -139,72 +135,10 @@ def short_path(p: str, root: str) -> str:
     return path.join(*parts[-3:])
 
 
-def char_width(ch: str) -> int:
-    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
-        return 0
-    cp = ord(ch)
-    if cp >= 0x1F300 or (0x2600 <= cp <= 0x27BF) or (0x2300 <= cp <= 0x23FF):
-        return 2
-    if unicodedata.east_asian_width(ch) in ("W", "F"):
-        return 2
-    return 1
-
-
-def disp_width(text: str) -> int:
-    return sum(char_width(c) for c in text)
-
-
-def _split_long_token(tok: str, max_w: int) -> list[str]:
-    out: list[str] = []
-    cur: list[str] = []
-    w = 0
-    for ch in tok:
-        cw = char_width(ch)
-        if cur and w + cw > max_w:
-            out.append("".join(cur))
-            cur = [ch]
-            w = cw
-        else:
-            cur.append(ch)
-            w += cw
-    if cur:
-        out.append("".join(cur))
-    return out
-
-
-def wrap_display_lines(text: str, max_w: int) -> list[str]:
-    out: list[str] = []
-    for para in text.splitlines():
-        para = para.strip()
-        if not para:
-            continue
-        cur = ""
-        cur_w = 0
-        for tok in TOKEN_RE.findall(para):
-            if tok.isspace():
-                if cur and cur_w + 1 <= max_w:
-                    cur += " "
-                    cur_w += 1
-                continue
-            tw = disp_width(tok)
-            if tw > max_w:
-                if cur.rstrip():
-                    out.append(cur.rstrip())
-                    cur, cur_w = "", 0
-                pieces = _split_long_token(tok, max_w)
-                out.extend(pieces[:-1])
-                cur = pieces[-1]
-                cur_w = disp_width(cur)
-            elif cur and cur_w + tw > max_w:
-                out.append(cur.rstrip())
-                cur = tok
-                cur_w = tw
-            else:
-                cur += tok
-                cur_w += tw
-        if cur.rstrip():
-            out.append(cur.rstrip())
-    return out
+def clip_progress(text: str) -> str:
+    if len(text) > PROGRESS_LIMIT:
+        return text[:PROGRESS_LIMIT - 3].rstrip() + "..."
+    return text
 
 
 def clean_progress_text(text: str) -> str:
@@ -216,53 +150,6 @@ def clean_progress_text(text: str) -> str:
     cleaned = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", cleaned)
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     return "\n".join(lines)
-
-
-def format_timeline_block(icon: str, text: str, ts: str | None = None) -> str:
-    lines = wrap_display_lines(clean_progress_text(text), BODY_WIDTH) or [""]
-    if len(lines) > 4:
-        lines = lines[:3] + [lines[3][: max(1, len(lines[3]) - 3)].rstrip() + "..."]
-
-    icon_prefix = f"{icon} "
-    indent = " " * disp_width(icon_prefix)
-    rail = TIMELINE_RAIL if ts is None else f"{ts} │"
-    rendered = [f"{rail} {icon_prefix}{lines[0]}"]
-    rendered.extend(f"{TIMELINE_RAIL} {indent}{line}" for line in lines[1:])
-    return "\n".join(rendered)
-
-
-def truncate_display_width(text: str, max_w: int) -> str:
-    if disp_width(text) <= max_w:
-        return text
-    limit = max(1, max_w - 3)
-    out: list[str] = []
-    w = 0
-    for ch in text:
-        cw = char_width(ch)
-        if w + cw > limit:
-            break
-        out.append(ch)
-        w += cw
-    return "".join(out).rstrip() + "..."
-
-
-def summarize_thought(text: str, max_w: int = BODY_WIDTH) -> str:
-    cleaned = clean_progress_text(text)
-    if not cleaned:
-        return ""
-    first = cleaned.splitlines()[0].strip()
-    first = re.sub(r"^(?:#+\s*|[-*•]\s*|\d+[.)]\s*)", "", first).strip()
-    if not first:
-        return ""
-    if disp_width(first) > max_w:
-        for sep in ("。", "！", "？", ". ", "; ", "；"):
-            idx = first.find(sep)
-            if idx > 0:
-                cand = first[: idx + (1 if sep in "。！？；" else 0)].strip()
-                if 10 <= disp_width(cand) <= max_w:
-                    return cand
-        return truncate_display_width(first, max_w)
-    return first
 
 
 def content_text(content) -> str:
@@ -311,9 +198,9 @@ def parse_tool_args(raw) -> dict:
 
 def fmt_cost(total_cost_usd, total_credits) -> str:
     if isinstance(total_cost_usd, (int, float)) and total_cost_usd > 0:
-        return f" · ${total_cost_usd:.2f}"
+        return f" cost_usd={total_cost_usd:.2f}"
     if isinstance(total_credits, (int, float)):
-        return f" · {total_credits:.2f} credits"
+        return f" credits={total_credits:.2f}"
     return ""
 
 
@@ -333,16 +220,16 @@ def handle_tools(tools, ctx, ui, steps_ref: dict, seen: set) -> None:
         if tname in EDIT_TOOLS:
             fp = args.get("path") or args.get("file_path") or ""
             if fp:
-                ui.sub("✏️", short_path(str(fp), ctx.repo))
+                ui.sub("edit", short_path(str(fp), ctx.repo))
         elif tname in BASH_TOOLS:
             cmdstr = args.get("command", "")
             if isinstance(cmdstr, str) and TEST_BUILD_RE.search(cmdstr):
                 if tid:
                     ctx.active_tests.setdefault(tid, time.monotonic())
-                ui.sub("🧪", "运行测试/检查中…")
+                ui.sub("test", "running")
         elif tname in TASK_TOOLS:
             desc = args.get("description") or args.get("subagent_type") or "subagent"
-            ui.sub("🤝", f"子代理: {desc}")
+            ui.sub("agent", str(desc))
 
 
 class UI:
@@ -352,18 +239,20 @@ class UI:
         self.last_narrative = self.t0
         self.thinking_mode = thinking_mode
         self.last_thought = ""
-        self.has_body = False
+        self.heartbeat_factor = 1
+        self.heartbeat_progress = None
         self.last_sub = None
 
     def note(self, msg: str) -> None:
         self.last_narrative = time.monotonic()
         self.last_thought = ""
-        self.status("💬", msg)
+        self.status("note", msg)
 
     def thought(self, raw: str) -> None:
         if self.thinking_mode == "off":
             return
-        summary = summarize_thought(raw)
+        first = clean_progress_text(raw).partition("\n")[0]
+        summary = clip_progress(re.sub(r"^(?:#+|[-*•]|\d+[.)])\s*", "", first).strip())
         if not summary or summary == self.last_thought:
             return
         now = time.monotonic()
@@ -371,42 +260,40 @@ class UI:
             return
         self.last_thought = summary
         self.last_narrative = now
-        self.status("💭", summary)
+        self.status("thought", summary)
 
-    def sub(self, icon: str, msg: str) -> None:
-        clean_msg = msg.replace("…", "...")
-        if self.last_sub == (icon, clean_msg):
+    def sub(self, tag: str, msg: str) -> None:
+        key = (tag, msg.replace("…", "..."))
+        if self.last_sub != key:
+            self.status(*key)
+            self.last_sub = key
+
+    def status(self, tag: str, msg: str) -> None:
+        text = " ".join(clean_progress_text(msg).splitlines())
+        if not text:
             return
-        if self.has_body:
-            self.last_print = safe_print(format_timeline_block(icon, clean_msg))
-        else:
-            self.status(icon, clean_msg)
-        self.last_sub = (icon, clean_msg)
-
-    def status(self, icon: str, msg: str, *, wrap: bool = True) -> None:
-        if self.has_body:
-            safe_print(TIMELINE_RAIL)
-        elapsed = self.elapsed()
-        line = format_timeline_block(icon, msg, elapsed) if wrap else f"{elapsed} │ {icon} {msg}"
-        self.last_print = safe_print(line)
-        self.has_body = True
+        self.last_print = safe_print(f"{self.elapsed()} [{tag}] {clip_progress(text)}")
         self.last_sub = None
+        self.heartbeat_factor = 1
 
     def heartbeat(self, seconds: int, steps: int, ctx: Ctx) -> None:
         now = time.monotonic()
-        if seconds <= 0 or now - self.last_print < seconds:
+        progress = (ctx.last_event_at, ctx.last_progress_at, steps)
+        if progress != self.heartbeat_progress:
+            self.heartbeat_factor = 1
+            self.heartbeat_progress = progress
+        if seconds <= 0 or now - self.last_print < seconds * self.heartbeat_factor:
             return
         if ctx.backend == "devin" and not ctx.sid:
-            detail = "Devin 会话尚未确认 · 暂时无法获取工具进度"
+            detail = "devin=unconfirmed"
         elif ctx.active_tests:
-            detail = f"测试运行中 {duration(now - min(ctx.active_tests.values()))}"
+            detail = f"test={duration(now - min(ctx.active_tests.values()))}"
         else:
             idle = now - (ctx.last_event_at if ctx.last_event_at is not None else self.t0)
-            if ctx.last_event_at is None or idle >= 120:
-                detail = f"{duration(idle)} 未收到后端事件，进程仍在运行"
-            else:
-                detail = f"最近事件 {duration(idle)} 前"
-        self.status("⏳", f"已执行 {steps} 步 · {detail}", wrap=False)
+            key = "silent" if ctx.last_event_at is None or idle >= 120 else "last_event"
+            detail = f"{key}={duration(idle)}"
+        self.last_print = safe_print(f"{self.elapsed()} [hb] steps={steps} {detail}")
+        self.heartbeat_factor = min(3, self.heartbeat_factor + 1)
 
     def elapsed(self) -> str:
         return fmt_elapsed(self.t0)
@@ -484,6 +371,7 @@ class Ctx:
         self.fixed_review_target = fixed_review_target
         self.prompt = ""
         self.uses_cjk = False
+        self.auto_provider = ""
         self.include_user_config = bool(args.include_user_config)
         self.auth_or_connection_error = False
         self.work_started = False
@@ -546,13 +434,18 @@ def worker_instructions(ctx: Ctx) -> str:
     return PROGRESS_HINT_EN if ctx.is_review else f"{PROGRESS_HINT_EN} {DEFAULT_WRITE_BOUNDARIES_EN}"
 
 
+def print_warning(msg: str) -> None:
+    text = msg.removeprefix("❌ ").removeprefix("⚠️ ")
+    print("[warn] " + clip_progress(" ".join(redact(text).splitlines())), file=sys.stderr, flush=True)
+
+
 def log_error(ctx: Ctx, msg: str, mode: str = "a") -> None:
     try:
         with ctx.stderr_file.open(mode, encoding="utf-8") as log:
             log.write(msg + "\n")
     except OSError as exc:
-        print(redact(f"❌ 无法写入日志 {ctx.stderr_file}: {exc}"), file=sys.stderr, flush=True)
-    print(redact(msg), file=sys.stderr, flush=True)
+        print_warning(f"无法写入日志 {ctx.stderr_file}: {exc}")
+    print_warning(msg)
 
 
 @contextlib.contextmanager
@@ -581,7 +474,7 @@ def write_report(ctx: Ctx, body: str, rc: int, ui: UI, source: str, *,
                 ctx.failure_kind = "missing_report"
                 detail = f"{ctx.title} 未返回可信的非空最终报告"
                 ctx.record_status(detail, error=True)
-                ui.status("⚠️", detail)
+                ui.status("warn", "missing final report")
                 rc = 1
             body, source = partial, "partial"
         ctx.out_file.parent.mkdir(parents=True, exist_ok=True)
@@ -603,32 +496,35 @@ def write_report(ctx: Ctx, body: str, rc: int, ui: UI, source: str, *,
     return rc
 
 
-def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> str:
+def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> tuple[str, str]:
     has_progress = bool(ctx.work_started or steps or ctx.sid)
     protected = ctx.review_protection in ("sandbox", "tools")
     if (not ctx.canceled and not ctx.timed_out and not ctx.include_user_config
             and ctx.backend in ISOLATED_BACKENDS and (protected or not has_progress)
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
-        return "当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试"
+        return ("当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试",
+                "retry with --include-user-config for custom providers")
     if (ctx.backend in ("pi", "opencode") and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
-        return f"检查 {ctx.title} 所选模型的提供商认证和连接后再继续"
+        return f"检查 {ctx.title} 所选模型的提供商认证和连接后再继续", "check provider authentication and connection"
     long_run = ctx.last_progress_at is not None and time.monotonic() - ctx.started_at >= 600
     if ctx.timed_out and (steps >= 20 or long_run):
         review = "，保留原只读评审参数" if ctx.is_review else ""
-        return f"先核对工作区改动和最后输出，省略 --timeout，用精简交接启动新会话{review}"
+        hint = "check changes and last output, omit --timeout and start a fresh session"
+        return (f"先核对工作区改动和最后输出，省略 --timeout，用精简交接启动新会话{review}",
+                hint + (" with review flags" if ctx.is_review else ""))
     if not protected and has_progress:
         action = "先检查工作区改动和失败原因"
         if ctx.is_review:
-            return action + "，确认安全后再重新评审"
+            return action + "，确认安全后再重新评审", "check changes before repeating review"
         if ctx.sid and not ctx.a.ephemeral:
-            return action + "，再决定是否用 --resume 继续"
-        return action + "，确认已完成的步骤后再继续"
+            return action + "，再决定是否用 --resume 继续", "check changes before --resume"
+        return action + "，确认已完成的步骤后再继续", "check changes and completed steps"
     if ctx.timed_out:
-        return "检查超时前的输出，再决定是否调整 --timeout"
+        return "检查超时前的输出，再决定是否调整 --timeout", "check output before adjusting --timeout"
     if ctx.canceled:
-        return "检查取消前的输出，再决定是否继续"
-    return "查看下方错误和日志，解决失败原因后再继续"
+        return "检查取消前的输出，再决定是否继续", "check output before continuing"
+    return "查看下方错误和日志，解决失败原因后再继续", "check errors and logs"
 
 
 def read_stderr_tail(path: pathlib.Path, start: int = 0) -> str:
@@ -726,24 +622,23 @@ def finish_run(ctx: Ctx, ui: UI, rc: int, steps: int = 0, cost: str = "") -> int
         log_error(ctx, f"❌ 无法写入运行结果 {ctx.result_file}: {exc}")
         rc = rc or 2
     elapsed = ui.elapsed()
-    if ui.has_body:
-        safe_print(RULE_LINE)
-    action = ""
+    mode = " mode=review" if ctx.is_review else ""
     if rc == 0:
-        safe_print(format_timeline_block("✅", f"完成 · {steps} 步{cost}", elapsed))
-        safe_print(f"{TIMELINE_RAIL}    报告: {ctx.out_file}")
+        safe_print(f"{elapsed} [done] ok steps={steps}{mode}{cost} report={ctx.out_file}")
     else:
         state = "已取消" if ctx.canceled else "超时" if ctx.timed_out else "失败"
-        safe_print(format_timeline_block("❌", f"{state} (exit {rc}) · {steps} 步", elapsed))
+        status = "canceled" if ctx.canceled else "timeout" if ctx.timed_out else "failed"
+        line = f"{elapsed} [fail] exit={rc} steps={steps} status={status}{mode}"
+        hint = "check CLI installation and PATH"
         if not ctx.missing_bin:
             tail = read_stderr_tail(ctx.stderr_file)
-            action = failure_action(ctx, steps, tail)
+            action, hint = failure_action(ctx, steps, tail)
             if write_failure(ctx, rc, state, steps, elapsed, action, tail):
-                safe_print(f"{TIMELINE_RAIL}    失败摘要: {ctx.failure_file}")
+                line += f" summary={ctx.failure_file}"
         if ctx.stderr_file.is_file():
-            safe_print(f"{TIMELINE_RAIL}    日志: {ctx.stderr_file}")
-        if action:
-            safe_print(f"{TIMELINE_RAIL}    提示: {action}")
+            line += f" log={ctx.stderr_file}"
+        safe_print(line)
+        safe_print(f"next={hint}")
     try:
         ctx.exit_file.write_text(f"{rc}\n", encoding="utf-8")
     except OSError as exc:

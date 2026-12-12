@@ -111,7 +111,7 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             auth_error = ctx.auth_or_connection_error
             ctx.record_status(detail, error=True)
             ctx.auth_or_connection_error |= auth_error
-            ui.status("⚠️", f"OpenCode 错误: {detail[:160]}")
+            ui.status("warn", f"OpenCode error: {detail}")
             failed = True
             return
 
@@ -136,15 +136,15 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 auth_error = ctx.auth_or_connection_error
                 ctx.record_status(detail, error=True)
                 ctx.auth_or_connection_error |= auth_error
-                label = f"重试 attempt={attempt}: {detail[:120]}" if attempt is not None else f"重试: {detail[:120]}"
-                ui.sub("🔁", label)
+                label = f"retry attempt={attempt}: {detail}" if attempt is not None else f"retry: {detail}"
+                ui.sub("info", label)
             else:
                 detail = ev.get("message") or ev.get("description") or ""
                 raw_part = ev.get("part")
                 if not detail and isinstance(raw_part, dict):
                     detail = raw_part.get("message") or raw_part.get("description") or ""
                 detail = str(detail).strip()
-                ui.sub("⏳", f"等待后台任务: {detail[:120]}" if detail else "等待后台任务…")
+                ui.sub("info", f"waiting for background task: {detail}" if detail else "waiting for background task")
             return
 
         part = ev.get("part")
@@ -222,26 +222,26 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                         if tool_id:
                             announced_tools.add(tool_id)
                         for path in paths:
-                            ui.sub("✏️", short_path(path, ctx.repo))
+                            ui.sub("edit", short_path(path, ctx.repo))
                 elif name in LOWERCASE_TASK_TOOLS:
                     if tool_id:
                         announced_tools.add(tool_id)
                     desc = args.get("description") or args.get("subagent_type") or state.get("title") or "subagent"
-                    ui.sub("🤖", f"子代理: {desc}")
+                    ui.sub("agent", str(desc))
                 elif name in LOWERCASE_BASH_TOOLS:
                     command = args.get("command")
                     if isinstance(command, str) and TEST_BUILD_RE.search(command):
                         if tool_id:
                             announced_tools.add(tool_id)
                             ctx.active_tests.setdefault(tool_id, time.monotonic())
-                        ui.sub("🧪", "运行测试/检查中…")
+                        ui.sub("test", "running")
             if tool_id and tool_id in ctx.active_tests and state.get("status") in ("completed", "error"):
                 ctx.active_tests.pop(tool_id)
                 exit_code = _opencode_test_exit(state)
                 if exit_code not in (0, None):
-                    ui.sub("⚠️", f"测试未通过 (exit={exit_code})，继续修复…")
+                    ui.sub("warn", f"test failed (exit={exit_code}), fixing...")
                 elif state.get("status") == "error":
-                    ui.sub("⚠️", "测试/检查未通过，继续处理…")
+                    ui.sub("warn", "test failed, fixing...")
 
     prompt = f"{instructions}\n\n{ctx.prompt}"
     with ctx.events_file.open("w", encoding="utf-8") as ev_out:
@@ -253,7 +253,7 @@ def run_opencode(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         ctx.failure_kind = "missing_report"
         detail = "OpenCode 未返回包含正文的完整答复"
         ctx.record_status(detail, error=True)
-        ui.status("⚠️", detail)
+        ui.status("warn", "missing final report")
         failed = True
     rc = write_report(ctx, report, rc or int(failed), ui, "step_finish")
     return rc, steps, fmt_cost(total_cost, None)

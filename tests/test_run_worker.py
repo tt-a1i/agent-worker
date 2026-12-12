@@ -33,7 +33,13 @@ import json, os, signal, sqlite3, subprocess, sys, time
 _argv = os.environ.get("MOCK_ARGV")
 if _argv:
     with open(_argv, "w", encoding="utf-8") as _fh:
-        _fh.write(json.dumps(sys.argv[1:]))
+        _args = sys.argv[1:]
+        # Capture file-backed instructions while the batch wrapper's temporary file exists.
+        if os.environ.get("MOCK_PROMPT_COPY") and "--append-system-prompt-file" in _args:
+            _index = _args.index("--append-system-prompt-file") + 1
+            with open(_args[_index], encoding="utf-8") as _prompt:
+                _args[_index] = _prompt.read()
+        _fh.write(json.dumps(_args))
 """
 
 DEVIN_SCHEMA = """
@@ -203,16 +209,12 @@ class WorkerTests(unittest.TestCase):
         self.assertIsNone(info["review_protection"])
         self.assertTrue(info["session_confirmed"])
         self.assertNotIn("th-123", self.read(outdir, "result.json"))
-        header, directory, top, first, sub, bottom, summary, report = proc.stdout.splitlines()
-        self.assertEqual(header, "🚀 Codex · default (medium) · repo")
-        self.assertEqual(directory, f"运行目录: {outdir}")
-        self.assertEqual(top, "─" * 50)
-        self.assertRegex(first, r"^[0-9]{2}:[0-9]{2} │ 🧪 运行测试/检查中\.\.\.$")
-        self.assertEqual(sub, "      │ ✏️ a.py")
-        self.assertEqual(bottom, top)
-        self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ✅ 完成 · 2 步$")
-        self.assertEqual(report, f"      │    报告: {outdir / 'out.md'}")
-        argv = json.loads(argv_file.read_text())
+        header, first, sub, summary = proc.stdout.splitlines()
+        self.assertEqual(header, f"[start] codex default (medium) repo=repo dir={outdir}")
+        self.assertRegex(first, r"^\d\d:\d\d \[test\] running$")
+        self.assertRegex(sub, r"^\d\d:\d\d \[edit\] a\.py$")
+        self.assertEqual(summary[6:], f"[done] ok steps=2 report={outdir / 'out.md'}")
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertIn("--ignore-user-config", argv)
         self.assertIn("model_reasoning_effort=medium", argv)
         self.assertIn("service_tier=default", argv)
@@ -224,7 +226,7 @@ class WorkerTests(unittest.TestCase):
         proc = self.run_argv("codex", mock, ["-C", str(self.repo), "--timeout", "60.5", "go"], env_extra=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         run_dir, = self.dir.glob("worker.codex.*")
-        self.assertIn(f"运行目录: {run_dir} · 硬时限 60.5s", proc.stdout.splitlines()[:2])
+        self.assertIn(f"timeout=60.5s repo=repo dir={run_dir}", proc.stdout.splitlines()[0])
         self.assertTrue((run_dir / "events.jsonl").exists())
 
     def test_codex_collab_progress_counts_completed_calls_once(self):
@@ -241,13 +243,13 @@ class WorkerTests(unittest.TestCase):
         proc, out = self.run_cli("codex", mock, "-e", "ultra", prompt="go")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(json.loads(self.read(out, "result.json"))["steps"], 4)
-        for cue in ("委派中", "委派完成", "发送指令", "等待", "关闭失败"):
-            self.assertIn(f"子代理 · {cue}", proc.stdout)
+        for cue in ("spawn_agent status=running", "spawn_agent status=completed", "send_input", "wait", "close_agent status=failed"):
+            self.assertIn(f"[agent] {cue}", proc.stdout)
         self.assertNotIn("private", proc.stdout)
-        self.assertIn("1 个运行中", proc.stdout)
+        self.assertIn("running=1", proc.stdout)
         self.assertEqual(self.read(out, "out.md"), "final")
 
-    def test_failure_and_progress_redact_before_wrapping_but_preserve_raw_logs(self):
+    def test_failure_and_progress_redact_before_clipping_but_preserve_raw_logs(self):
         mock = self.write_mock("codex", """
             text = "ghp_example123 Bearer " + "A"*100 + " sk-example-secret OPENAI_API_KEY=example456"
             print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":text}}))
@@ -277,10 +279,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 124, proc.stderr)
         failure = self.read(out, "failure.md")
         self.assertRegex(failure, r"最后有效进展距终止: \d+s")
-        for target in (failure, proc.stdout):
-            self.assertIn("工作区改动和最后输出", target)
-            self.assertIn("省略 --timeout，用精简交接启动新会话", target)
-            self.assertNotIn("--resume", target)
+        self.assertIn("工作区改动和最后输出", failure)
+        self.assertIn("省略 --timeout，用精简交接启动新会话", failure)
+        self.assertIn("next=check changes and last output, omit --timeout", proc.stdout)
+        self.assertNotIn("--resume", failure + proc.stdout)
 
     def test_codex_auto_detects_custom_provider_or_base_url(self):
         mock = self.write_mock("codex", 'print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))')
@@ -301,9 +303,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertNotIn("--ignore-user-config", argv)
                 for setting in ("service_tier=default", "model_reasoning_effort=medium", "model_reasoning_summary=concise"):
                     self.assertEqual(argv[argv.index(setting) - 1], "-c")
-                notices = [line for line in proc.stdout.splitlines() if "ℹ️" in line]
-                self.assertEqual(len(notices), 1)
-                self.assertTrue(notices[0].endswith(f"ℹ️ 检测到自定义 Codex provider ({label})，已自动保留用户配置"))
+                self.assertIn(f"provider={label} user_config=auto", proc.stdout.splitlines()[0])
                 self.assertNotIn("relay.example", proc.stdout)
 
     def test_codex_ignores_default_nested_or_malformed_provider_settings(self):
@@ -319,7 +319,7 @@ class WorkerTests(unittest.TestCase):
                 proc, _ = self.run_cli("codex", mock, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("--ignore-user-config", json.loads(argv_file.read_text(encoding="utf-8")))
-                self.assertNotIn("已自动保留用户配置", proc.stdout)
+                self.assertNotIn("user_config=auto", proc.stdout)
 
     def test_codex_user_config_precedence(self):
         (self.codex_home / "config.toml").write_text('model_provider = "magpie"\n', encoding="utf-8")
@@ -349,7 +349,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 self.assertEqual("--ignore-user-config" in argv, isolated)
-                self.assertEqual("已自动保留用户配置" in proc.stdout, auto)
+                self.assertEqual("user_config=auto" in proc.stdout, auto)
 
     def test_user_config_flags_are_mutually_exclusive(self):
         proc, _ = self.run_cli(
@@ -371,8 +371,8 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.read(outdir, "out.md"), "native review")
                 self.assertEqual(self.read(outdir, "sid").strip(), "native-sid")
-                self.assertIn("🚀 Codex · default (high · review · sandbox · strict-read-only)", proc.stdout)
-                argv = json.loads(argv_file.read_text())
+                self.assertIn("[start] codex default (high) mode=review protection=sandbox strict=true", proc.stdout)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 self.assertIn("review", argv)
                 self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
                 self.assertEqual(argv[argv.index("approval_policy=never") - 1], "-c")
@@ -389,7 +389,7 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("codex", mock, "--review", prompt="please review", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "reviewed")
-        argv = json.loads(argv_file.read_text())
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("review", argv)
         self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
@@ -541,19 +541,19 @@ class WorkerTests(unittest.TestCase):
             # Initial English write run gets English guardrails, no Chinese instructions.
             proc, _ = self.run_cli(backend, mock, prompt="fix the parser bug", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
             self.assertIn("do not run git commit or git push", combined)
             self.assertNotIn("不要执行 git commit 或 git push", combined)
             # Initial Chinese write run gets Chinese guardrails.
             proc, _ = self.run_cli(backend, mock, prompt="修复解析器问题", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
             self.assertIn("不要执行 git commit 或 git push", combined)
             self.assertNotIn("do not run git commit or git push", combined)
             # Chinese read-only review gets Chinese review notice and no write boundaries.
             proc, _ = self.run_cli(backend, mock, "--review", prompt="请审查这个改动", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text()))
+            combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
             self.assertIn("这是只读审查。", combined)
             self.assertNotIn("不要执行 git commit 或 git push", combined)
 
@@ -634,7 +634,7 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("codex", mock, prompt="do it")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(self.read(outdir, "exit").strip(), "1")
-        self.assertIn("⚠️", proc.stdout)
+        self.assertIn("[warn]", proc.stdout)
         self.assertIn("quota exhausted", proc.stdout)
 
     def test_codex_final_note_not_echoed_as_progress(self):
@@ -645,24 +645,18 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("codex", mock, "--heartbeat", "0", prompt="do it")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "FINAL ANSWER")
-        header, directory, rule, summary, report = proc.stdout.splitlines()
-        self.assertEqual(header, "🚀 Codex · default (medium) · repo")
-        self.assertEqual(directory, f"运行目录: {outdir}")
-        self.assertEqual(rule, "─" * 50)
-        self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ✅ 完成 · 0 步$")
-        self.assertEqual(report, f"      │    报告: {outdir / 'out.md'}")
+        header, summary = proc.stdout.splitlines()
+        self.assertEqual(header, f"[start] codex default (medium) repo=repo dir={outdir}")
+        self.assertEqual(summary[6:], f"[done] ok steps=0 report={outdir / 'out.md'}")
 
-    def test_codex_failure_without_progress_has_one_rule(self):
+    def test_codex_failure_without_progress_shows_paths_and_next_step(self):
         mock = self.write_mock("codex", "sys.exit(3)\n")
         proc, outdir = self.run_cli("codex", mock, "--heartbeat", "0", prompt="do it")
         self.assertEqual(proc.returncode, 3, proc.stderr)
-        header, directory, rule, summary, failure, log, _ = proc.stdout.splitlines()
-        self.assertEqual(header, "🚀 Codex · default (medium) · repo")
-        self.assertEqual(directory, f"运行目录: {outdir}")
-        self.assertEqual(rule, "─" * 50)
-        self.assertRegex(summary, r"^[0-9]{2}:[0-9]{2} │ ❌ 失败 \(exit 3\) · 0 步$")
-        self.assertEqual(failure, f"      │    失败摘要: {outdir / 'failure.md'}")
-        self.assertEqual(log, f"      │    日志: {outdir / 'stderr.log'}")
+        header, summary, hint = proc.stdout.splitlines()
+        self.assertEqual(header, f"[start] codex default (medium) repo=repo dir={outdir}")
+        self.assertEqual(summary[6:], f"[fail] exit=3 steps=0 status=failed summary={outdir / 'failure.md'} log={outdir / 'stderr.log'}")
+        self.assertEqual(hint, "next=check errors and logs")
 
     def test_isolated_auth_or_connection_failure_suggests_using_user_config(self):
         hint = "请加 --include-user-config 重试"
@@ -678,7 +672,7 @@ class WorkerTests(unittest.TestCase):
                     proc, outdir = self.run_cli(backend, mock, *flags, prompt="go")
                     self.assertEqual(proc.returncode, rc, proc.stderr)
                     self.assertEqual(self.read(outdir, "exit").strip(), str(rc))
-                    self.assertEqual(proc.stdout.count(hint), 0 if flags else 1)
+                    self.assertEqual(proc.stdout.count("--include-user-config"), 0 if flags else 1)
                     self.assertEqual(self.read(outdir, "failure.md").count(hint), 0 if flags else 1)
 
     def test_isolated_write_failure_checks_checkout_before_resume(self):
@@ -698,7 +692,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertEqual("--include-user-config" in proc.stdout, can_retry)
                 self.assertEqual("--resume" in proc.stdout, can_resume)
-                self.assertEqual("先检查工作区改动" in proc.stdout, not review)
+                self.assertEqual("check changes" in proc.stdout, not review)
                 report = self.read(outdir, "failure.md")
                 self.assertIn("turn.failed: HTTP 403", report)
                 self.assertIn(f"SID: {event.get('thread_id', '（无）')}", report)
@@ -827,13 +821,13 @@ class WorkerTests(unittest.TestCase):
         mock = self.write_mock("claude", "time.sleep(10)\n")
         proc, outdir = self.run_cli("claude", mock, "--timeout", "0.4", prompt="go", timeout=6)
         self.assertEqual(proc.returncode, 124, proc.stderr)
-        self.assertIn("超时 (exit 124)", proc.stdout)
+        self.assertIn("[fail] exit=124 steps=0 status=timeout", proc.stdout)
         self.assertEqual(json.loads(self.read(outdir, "result.json"))["status"], "timeout")
         self.assertIn("超时: 是", self.read(outdir, "failure.md"))
         mock = self.write_mock("claude", "sys.exit(124)\n")
         proc, outdir = self.run_cli("claude", mock, "--timeout", "10", prompt="go")
         self.assertEqual(proc.returncode, 124, proc.stderr)
-        self.assertIn("失败 (exit 124)", proc.stdout)
+        self.assertIn("[fail] exit=124 steps=0 status=failed", proc.stdout)
         self.assertEqual(json.loads(self.read(outdir, "result.json"))["status"], "failed")
         self.assertIn("超时: 否", self.read(outdir, "failure.md"))
 
@@ -906,11 +900,11 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "all done")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-c")
-        self.assertIn("🚀 Claude · sonnet (medium)", proc.stdout)
-        self.assertIn("$0.05", proc.stdout)
+        self.assertIn("[start] claude sonnet (medium)", proc.stdout)
+        self.assertIn("cost_usd=0.05", proc.stdout)
         self.assertIn("先看代码", proc.stdout)
-        self.assertIn("✏️ a.py", proc.stdout)
-        argv = json.loads(argv_file.read_text())
+        self.assertIn("[edit] a.py", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--effort") + 1], "medium")
         self.assertIn("--session-id", argv)
@@ -923,8 +917,8 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, _ = self.run_cli("claude", mock, "--review", prompt="review", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("🚀 Claude · opus (high · review · prompt)", proc.stdout)
-        argv = json.loads(argv_file.read_text())
+        self.assertIn("[start] claude opus (high) mode=review protection=prompt", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("--model") + 1], "opus")
         self.assertEqual(argv[argv.index("--effort") + 1], "high")
 
@@ -935,7 +929,7 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, _ = self.run_cli("claude", mock, "--include-user-config", prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        argv = json.loads(argv_file.read_text())
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertNotIn("--strict-mcp-config", argv)
 
     def test_claude_includes_user_config_from_backend_list(self):
@@ -995,10 +989,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "review ok")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-q")
-        self.assertIn("🚀 Qoder · Step-5 (high · review · prompt)", proc.stdout)
-        self.assertIn("1.25 credits", proc.stdout)
-        self.assertIn("🧪", proc.stdout)
-        argv = json.loads(argv_file.read_text())
+        self.assertIn("[start] qoder Step-5 (high) mode=review protection=prompt", proc.stdout)
+        self.assertIn("credits=1.25", proc.stdout)
+        self.assertIn("[test]", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "high")
         self.assertIn("--strict-mcp-config", argv)
@@ -1011,8 +1005,8 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, _ = self.run_cli("qoder", mock, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("🚀 Qoder · Step-5 (medium)", proc.stdout)
-        argv = json.loads(argv_file.read_text())
+        self.assertIn("[start] qoder Step-5 (medium)", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
 
@@ -1025,16 +1019,16 @@ class WorkerTests(unittest.TestCase):
             env_extra={"MOCK_ARGV": str(argv_file), "AGENT_WORKER_DEVIN_DB": str(db)},
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("🚀 Devin · swe-2-1-high", proc.stdout)
-        argv = json.loads(argv_file.read_text())
+        self.assertIn("[start] devin swe-2-1-high", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("--model") + 1], "swe-2-1-high")
         proc2, _ = self.run_cli(
             "devin", mock, "-m", "claude-opus-5-5-high", prompt="go",
             env_extra={"MOCK_ARGV": str(argv_file), "AGENT_WORKER_DEVIN_DB": str(db)},
         )
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
-        self.assertIn("🚀 Devin · claude-opus-5-5-high", proc2.stdout)
-        argv2 = json.loads(argv_file.read_text())
+        self.assertIn("[start] devin claude-opus-5-5-high", proc2.stdout)
+        argv2 = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv2[argv2.index("--model") + 1], "claude-opus-5-5-high")
 
     # ------------------------------------------------------------------- kimi
@@ -1055,10 +1049,10 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "kimi final answer")
         self.assertEqual(self.read(outdir, "sid").strip(), "session_abc")
-        self.assertIn("🚀 Kimi · default", proc.stdout)
+        self.assertIn("[start] kimi default", proc.stdout)
         self.assertIn("检查中", proc.stdout)
-        self.assertIn("🧪", proc.stdout)
-        argv = json.loads(argv_file.read_text())
+        self.assertIn("[test]", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertIn("--output-format", argv)
         self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
         self.assertNotIn("--auto", argv)
@@ -1082,7 +1076,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "forked run ok")
         self.assertEqual(self.read(outdir, "sid").strip(), "session_forked_1")
-        argv = json.loads(argv_file.read_text())
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertIn("-S", argv)
         self.assertEqual(argv[argv.index("-S") + 1], "session_forked_1")
 
@@ -1157,7 +1151,7 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("kimi", mock, prompt="go")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(self.read(outdir, "exit").strip(), "1")
-        self.assertIn("❌ 失败 (exit 1)", proc.stdout)
+        self.assertIn("[fail] exit=1 ", proc.stdout)
 
     # ------------------------------------------------------------------ pi
 
@@ -1196,8 +1190,8 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, outdir = self.run_cli("pi", mock, "--thinking", "on", stdin_text="当前任务")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        for fragment in ("Pi · default", "Inspect the tests", "Update the affected files",
-                         "demo.py", "运行测试/检查中", "测试/检查未通过", "2 步 · $0.03"):
+        for fragment in ("[start] pi default", "Inspect the tests", "Update the affected files",
+                         "demo.py", "[test] running", "test failed", "steps=2 cost_usd=0.03"):
             self.assertIn(fragment, proc.stdout)
         self.assertEqual(self.read(outdir, "out.md"), "Final report")
         self.assertEqual(self.read(outdir, "sid"), "pi-full-id\n")
@@ -1572,12 +1566,12 @@ class WorkerTests(unittest.TestCase):
                        "OPENCODE_SESSION_ID": "parent-session"},
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        for fragment in ("OpenCode · default", "💭 Inspect the workspace", "💬 我先查看文件。", "💬 工具步骤结束。",
-                         "✏️ one.py", "✏️ two.py", "✏️ three.py", "✏️ four.py", "✏️ moved.py", "✏️ five.py",
-                         "🧪 运行测试/检查中", "⚠️ 测试未通过 (exit=2)", "⚠️ 测试/检查未通过",
-                         "🤖 子代理: Check the fixtures", "完成 · 10 步 · $0.33"):
+        for fragment in ("[start] opencode default", "[thought] Inspect the workspace", "[note] 我先查看文件。", "[note] 工具步骤结束。",
+                         "[edit] one.py", "[edit] two.py", "[edit] three.py", "[edit] four.py", "[edit] moved.py", "[edit] five.py",
+                         "[test] running", "[warn] test failed (exit=2)", "[warn] test failed",
+                         "[agent] Check the fixtures", "[done] ok steps=10 cost_usd=0.33"):
             self.assertIn(fragment, proc.stdout)
-        self.assertEqual(proc.stdout.count("✏️ one.py"), 1)
+        self.assertEqual(proc.stdout.count("[edit] one.py"), 1)
         self.assertNotIn("最终报告", proc.stdout)
         self.assertEqual(report.read_text(encoding="utf-8"), "# 最终报告\n\n检查完成。")
         self.assertEqual(self.read(outdir, "sid"), "ses_root\n")
@@ -1603,10 +1597,10 @@ class WorkerTests(unittest.TestCase):
                 proc, outdir = self.run_cli("opencode", mock, "--ephemeral", "--thinking", "off", *flags,
                                             prompt="go", env_extra={"EXPECTED_MODEL": model})
                 self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertNotIn("💭", proc.stdout)
+                self.assertNotIn("[thought]", proc.stdout)
                 self.assertEqual(self.read(outdir, "out.md"), "Done.")
                 self.assertFalse((outdir / "sid").exists())
-                self.assertNotIn("$0.00", proc.stdout)
+                self.assertNotIn("cost_usd=0.00", proc.stdout)
 
     def test_opencode_rejects_invalid_options_before_launch(self):
         mock = self.write_mock("opencode", "raise AssertionError('must not launch')")
@@ -1681,7 +1675,7 @@ class WorkerTests(unittest.TestCase):
                 proc, outdir = self.run_cli("opencode", mock, prompt="go",
                                             env_extra={"MOCK_ERROR": json.dumps(payload)})
                 self.assertEqual(proc.returncode, 1, proc.stderr)
-                self.assertIn(f"⚠️ OpenCode 错误: {message}", proc.stdout)
+                self.assertIn(f"[warn] OpenCode error: {message}", proc.stdout)
                 failure = self.read(outdir, "failure.md")
                 self.assertIn(message, failure)
                 self.assertIn("检查 OpenCode 所选模型的提供商认证和连接", failure)
@@ -1695,7 +1689,7 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, outdir = self.run_cli("opencode", mock, prompt="go")
         self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertIn("💬 I will run the tests.", proc.stdout)
+        self.assertIn("[note] I will run the tests.", proc.stdout)
         self.assertEqual(self.read(outdir, "out.md"), "")
         self.assertIn("未返回包含正文的完整答复", self.read(outdir, "failure.md"))
 
@@ -1745,9 +1739,9 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("opencode", mock, prompt="go")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "Final report.")
-        self.assertIn("$0.33", proc.stdout)
-        self.assertNotIn("$0.44", proc.stdout)
-        self.assertNotIn("$0.94", proc.stdout)
+        self.assertIn("cost_usd=0.33", proc.stdout)
+        self.assertNotIn("cost_usd=0.44", proc.stdout)
+        self.assertNotIn("cost_usd=0.94", proc.stdout)
         self.assertNotIn("Final report.", proc.stdout)
         self.assertFalse((outdir / "failure.md").exists())
 
@@ -1765,10 +1759,10 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("opencode", mock, prompt="go")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "Done.")
-        self.assertIn("重试", proc.stdout)
+        self.assertIn("[info] retry", proc.stdout)
         self.assertIn("attempt=2", proc.stdout)
         self.assertIn("provider connection refused", proc.stdout)
-        self.assertIn("等待后台任务", proc.stdout)
+        self.assertIn("[info] waiting for background task", proc.stdout)
         self.assertFalse((outdir / "failure.md").exists())
 
     def test_opencode_tool_incomplete_first_event_then_completed_and_empty_id(self):
@@ -1797,10 +1791,10 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("opencode", mock, prompt="go")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "Done.")
-        self.assertIn("✏️ fixed.py", proc.stdout)
-        self.assertEqual(proc.stdout.count("✏️ fixed.py"), 1)
-        self.assertIn("🧪 运行测试/检查中", proc.stdout)
-        self.assertIn("测试未通过 (exit=3)", proc.stdout)
+        self.assertIn("[edit] fixed.py", proc.stdout)
+        self.assertEqual(proc.stdout.count("[edit] fixed.py"), 1)
+        self.assertIn("[test] running", proc.stdout)
+        self.assertIn("test failed (exit=3)", proc.stdout)
         self.assertNotIn("exit=9", proc.stdout)
 
     def test_opencode_reasoning_only_and_blank_stop_are_not_reports(self):
@@ -1909,13 +1903,13 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--input") + 1], "-")
         self.assertEqual(self.read(outdir, "sid").strip(), "mvs_test_123")
         self.assertEqual(self.read(outdir, "out.md"), "# Final Stage Report\nAll fixed.")
-        self.assertIn("MiniMax · minimax/MiniMax-M4 (medium)", proc.stdout)
-        self.assertIn("💬 先检查测试并修改目标文件。", proc.stdout)
-        self.assertIn("🧪 运行测试/检查中...", proc.stdout)
-        self.assertIn("⚠️ 测试未通过 (exit=1)，继续修复...", proc.stdout)
-        self.assertIn("✏️ src/app.py", proc.stdout)
-        self.assertIn("🤝 子代理: check edge cases", proc.stdout)
-        self.assertIn("4 步", proc.stdout)
+        self.assertIn("[start] minimax minimax/MiniMax-M4 (medium)", proc.stdout)
+        self.assertIn("[note] 先检查测试并修改目标文件。", proc.stdout)
+        self.assertIn("[test] running", proc.stdout)
+        self.assertIn("[warn] test failed (exit=1), fixing...", proc.stdout)
+        self.assertIn(f"[edit] {pathlib.Path('src', 'app.py')}", proc.stdout)
+        self.assertIn("[agent] check edge cases", proc.stdout)
+        self.assertIn("steps=4", proc.stdout)
         self.assertEqual(list(outdir.glob(".out.stage.*")), [])
 
     def test_minimax_failure_status_and_partial_delta_excerpt_and_fallback_report(self):
@@ -1926,7 +1920,7 @@ class WorkerTests(unittest.TestCase):
         """)
         proc_ok, out_ok = self.run_cli("minimax", mock_ok, "--review", prompt="review this")
         self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-        self.assertIn("(high · review · prompt)", proc_ok.stdout)
+        self.assertIn("(high) mode=review protection=prompt", proc_ok.stdout)
         self.assertEqual(self.read(out_ok, "out.md"), "Fallback final text")
 
         # Non-succeeded exec.completed fails even on exit 0 and records delta excerpt in failure.md
@@ -1961,7 +1955,7 @@ class WorkerTests(unittest.TestCase):
         self.assertTrue(info["startup_busy"] and info["startup_retried"])
         self.assertIsNone(info["failure_kind"])
         self.assertEqual(self.read(out, "out.md"), "recovered")
-        self.assertIn("重试一次", proc.stdout)
+        self.assertIn("[info] MiniMax SQLite busy, retry in", proc.stdout)
         self.assertIn("first attempt", self.read(out, "stderr.log"))
         self.assertIn("second attempt", self.read(out, "stderr.log"))
         self.assertIn("SQLITE_BUSY", self.read(out, "events.jsonl"))
@@ -2077,13 +2071,13 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("b.py", events)
         self.assertNotIn("discarded branch answer", events)
         self.assertNotIn("回退", proc.stderr)
-        self.assertIn("💬 检查中", proc.stdout)
-        self.assertIn("✏️ a.py", proc.stdout)
-        self.assertIn("✏️ b.py", proc.stdout)
-        self.assertIn("2 步", proc.stdout)
+        self.assertIn("[note] 检查中", proc.stdout)
+        self.assertIn("[edit] a.py", proc.stdout)
+        self.assertIn("[edit] b.py", proc.stdout)
+        self.assertIn("steps=2", proc.stdout)
         self.assertIn("[注：", copy_file.read_text(encoding="utf-8"))
         self.assertEqual(list(outdir.glob(".prompt.*")), [])
-        argv = json.loads(argv_file.read_text())
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("--permission-mode") + 1], "dangerous")
         self.assertIn("--prompt-file", argv)
         self.assertEqual(argv[argv.index("--model") + 1], "swe-2-1-high")
@@ -2165,7 +2159,7 @@ class WorkerTests(unittest.TestCase):
         self.assertIn("new_file.py", proc.stdout)
         self.assertNotIn("old_file.py", proc.stdout)
         self.assertNotIn("旧会话", proc.stdout)
-        self.assertIn("1 步", proc.stdout)
+        self.assertIn("steps=1", proc.stdout)
 
     def test_devin_main_chain_branch_excluded(self):
         db = self.init_devin_db()
@@ -2189,7 +2183,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("aaa_main.py", proc.stdout)
         self.assertNotIn("zz_branch.py", proc.stdout)
-        self.assertIn("1 步", proc.stdout)
+        self.assertIn("steps=1", proc.stdout)
         events = self.read(outdir, "events.jsonl")
         self.assertIn("aaa_main.py", events)
         self.assertNotIn("zz_branch.py", events)
@@ -2337,7 +2331,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(self.read(outdir, "sid").strip(), sid)
         self.assertIn("followup.py", proc.stdout)
         self.assertNotIn("history.py", proc.stdout)
-        self.assertIn("1 步", proc.stdout)
+        self.assertIn("steps=1", proc.stdout)
         events = self.read(outdir, "events.jsonl")
         self.assertIn("followup.py", events)
         self.assertNotIn("history.py", events)
@@ -2438,7 +2432,7 @@ class WorkerTests(unittest.TestCase):
         proc, outdir = self.run_cli("claude", mock, prompt="fail")
         self.assertEqual(proc.returncode, 1, proc.stderr)
         self.assertEqual(self.read(outdir, "exit").strip(), "1")
-        self.assertIn("❌ 失败 (exit 1)", proc.stdout)
+        self.assertIn("[fail] exit=1 ", proc.stdout)
 
     def test_large_prompt_to_failing_child_no_broken_pipe_crash(self):
         mock = self.write_mock("claude", "sys.exit(3)\n")
@@ -2512,10 +2506,10 @@ class WorkerTests(unittest.TestCase):
             stdout, stderr = proc.communicate(timeout=4)
             self.assertEqual(proc.returncode, 143, stderr)
             self.assertEqual(self.read(outdir, "exit"), "143\n")
-            self.assertIn("❌ 已取消 (exit 143) · 0 步", stdout)
+            self.assertIn("[fail] exit=143 steps=0 status=canceled", stdout)
             self.assertIn("状态: 已取消", self.read(outdir, "failure.md"))
             self.assertEqual(json.loads(self.read(outdir, "result.json"))["status"], "canceled")
-            self.assertIn(f"      │    日志: {outdir / 'stderr.log'}", stdout)
+            self.assertIn(f" log={outdir / 'stderr.log'}", stdout)
             self.assert_pid_reaped(int(pid_file.read_text()))
             reaped = True
         finally:
@@ -2619,7 +2613,7 @@ class WorkerTests(unittest.TestCase):
                     proc, outdir = self.run_cli(backend, mock, *flags, prompt="private task",
                                                 env_extra={"MOCK_STREAM": stream if success else " \t\n"})
                     self.assertEqual(proc.returncode, 0 if success else 1, proc.stdout + proc.stderr)
-                    self.assertIn("review · " + protection, proc.stdout)
+                    self.assertIn("mode=review protection=" + protection, proc.stdout)
                     raw = self.read(outdir, "result.json")
                     self.assertNotIn("private", raw)
                     self.assertNotIn(str(self.repo), raw)
@@ -2945,8 +2939,8 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, self.read(outdir, "stderr.log"))
         argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("--model") + 1], model)
-        self.assertIn("🚀 Claude", proc.stdout)
-        self.assertIn("✅ 完成", proc.stdout)
+        self.assertIn("[start] claude", proc.stdout)
+        self.assertIn("[done] ok", proc.stdout)
         self.assertEqual(self.read(outdir, "out.md"), "报告 🚀")
         self.assertIn('"报告 🚀"', self.read(outdir, "events.jsonl"))
 
@@ -2954,7 +2948,7 @@ class WorkerTests(unittest.TestCase):
         proc, _ = self.run_cli("claude", missing, prompt="go",
                                env_extra={"PYTHONIOENCODING": "gbk:strict"})
         self.assertEqual(proc.returncode, 127)
-        self.assertIn("❌ 找不到可执行文件", proc.stderr)
+        self.assertIn("[warn] 找不到可执行文件", proc.stderr)
 
         missing.mkdir()
         proc, outdir = self.run_cli("claude", missing, prompt="go")
@@ -3003,7 +2997,7 @@ class WorkerTests(unittest.TestCase):
                 proc, outdir = self.run_cli("claude", mock, flag, str(report), prompt="go")
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(report.read_text(encoding="utf-8"), "custom report")
-                self.assertTrue(proc.stdout.endswith(f"      │    报告: {report}\n"))
+                self.assertTrue(proc.stdout.endswith(f" report={report}\n"))
                 self.assertFalse((outdir / "out.md").exists())
 
     def test_output_aliases_cannot_clobber_run_records(self):
@@ -3050,7 +3044,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertEqual(self.read(outdir, "exit"), "2\n")
         self.assertIn("无法写入报告", self.read(outdir, "stderr.log"))
-        self.assertIn("❌ 失败 (exit 2)", proc.stdout)
+        self.assertIn("[fail] exit=2 ", proc.stdout)
         self.assertEqual(json.loads(self.read(outdir, "result.json"))["failure_kind"], "report_write")
 
     def test_prompt_file_cleaned_when_events_open_fails(self):
@@ -3174,11 +3168,37 @@ class RunnerUnitTests(unittest.TestCase):
                 clock.return_value = 350
                 ui.heartbeat(0, 0, ctx)
             lines = output.getvalue()
-            self.assertEqual(lines.count("⏳"), 4)
-            self.assertIn("已执行 2 步 · 最近事件 6s 前", lines)
-            self.assertIn("3m 未收到后端事件，进程仍在运行", lines)
-            self.assertIn("已执行 3 步 · 测试运行中 1m12s", lines)
-            self.assertIn("Devin 会话尚未确认 · 暂时无法获取工具进度", lines)
+            self.assertEqual(lines.count("[hb]"), 4)
+            self.assertIn("[hb] steps=2 last_event=6s", lines)
+            self.assertIn("[hb] steps=2 silent=3m", lines)
+            self.assertIn("[hb] steps=3 test=1m12s", lines)
+            self.assertIn("[hb] steps=0 devin=unconfirmed", lines)
+
+    def test_heartbeat_backoff_caps_and_resets_on_progress(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
+            ctx = reporting.Ctx(run_worker.build_parser().parse_args(["codex", "-d", temp]), False, False)
+            ui = reporting.UI()
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                for second in range(1, 361):
+                    clock.return_value = second
+                    ui.heartbeat(40, 0, ctx)
+                self.assertEqual(output.getvalue().splitlines(), [
+                    "00:40 [hb] steps=0 silent=40s",
+                    "02:00 [hb] steps=0 silent=2m",
+                    "04:00 [hb] steps=0 silent=4m",
+                    "06:00 [hb] steps=0 silent=6m",
+                ])
+                ctx.last_event_at = 395
+                clock.return_value = 400
+                ui.heartbeat(40, 0, ctx)
+                clock.return_value = 410
+                ui.note("working")
+                clock.return_value = 450
+                ui.heartbeat(40, 0, ctx)
+            self.assertEqual(output.getvalue().splitlines()[4:], [
+                "06:40 [hb] steps=0 last_event=5s", "06:50 [note] working", "07:30 [hb] steps=0 last_event=55s",
+            ])
 
     def test_codex_heartbeat_test_duration_ends_on_completion(self):
         with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
@@ -3199,8 +3219,8 @@ class RunnerUnitTests(unittest.TestCase):
             with patch.object(codex, "resolve_bin", return_value="codex"), \
                     patch.object(codex, "execute", side_effect=launch), contextlib.redirect_stdout(output):
                 self.assertEqual(codex.run_codex(ctx, reporting.UI())[:2], (0, 1))
-            self.assertIn("测试运行中 1m12s", output.getvalue())
-            self.assertIn("已执行 1 步 · 最近事件 40s 前", output.getvalue())
+            self.assertIn("test=1m12s", output.getvalue())
+            self.assertIn("[hb] steps=1 last_event=40s", output.getvalue())
 
     def test_minimax_backoff_respects_deadline_and_cancellation(self):
         for stop in ("canceled", "timed_out", "interrupt", "deadline", "different_error"):
@@ -3246,7 +3266,7 @@ class RunnerUnitTests(unittest.TestCase):
             clock.return_value = 650
             ctx.timed_out = True
             ctx.record_progress()
-            action = reporting.failure_action(ctx, 1, "")
+            action, _ = reporting.failure_action(ctx, 1, "")
             self.assertIn("精简交接", action)
             self.assertNotIn("--resume", action)
             self.assertTrue(reporting.write_failure(ctx, 124, "超时", 1, "10:50", action, ""))
@@ -3929,7 +3949,7 @@ class RunnerUnitTests(unittest.TestCase):
         sink.finish()
         self.assertEqual(lines, ["测"])
 
-    def test_elapsed_always_has_five_ascii_characters(self):
+    def test_elapsed_is_compact_and_unpadded_for_long_runs(self):
         for seconds, expected in (
             (-1, "00:00"),
             (2, "00:02"),
@@ -3938,72 +3958,35 @@ class RunnerUnitTests(unittest.TestCase):
             (6000, "1h40m"),
             (9 * 3600 + 5 * 60, "9h05m"),
             (35999, "9h59m"),
-            (36000, "10h+ "),
-            (100 * 3600, "99h+ "),
+            (36000, "10h+"),
+            (100 * 3600, "99h+"),
         ):
             with self.subTest(seconds=seconds), patch.object(
                 time, "monotonic", return_value=100 + seconds
             ):
                 timestamp = reporting.fmt_elapsed(100)
                 self.assertEqual(timestamp, expected)
-                self.assertEqual(len(timestamp.encode("ascii")), 5)
-                self.assertEqual(reporting.format_timeline_block("💬", "消息", timestamp).index("│"), 6)
 
-    def test_block_cleans_wraps_and_truncates_text(self):
-        full_line = "测" * 29
-        self.assertEqual(
-            reporting.format_timeline_block("✏️", f"**{full_line}**`代码`…", "00:02"),
-            f"00:02 │ ✏️ {full_line}\n      │    代码...",
-        )
-        self.assertEqual(
-            reporting.format_timeline_block("💬", full_line * 5, "00:19").splitlines(),
-            [
-                f"00:19 │ 💬 {full_line}",
-                f"      │    {full_line}",
-                f"      │    {full_line}",
-                f"      │    {'测' * 26}...",
-            ],
-        )
-
-    def test_timeline_sub_wraps_and_caps_on_the_rail(self):
+    def test_progress_is_single_line_clipped_and_deduplicated(self):
         ui = reporting.UI()
         output = io.StringIO()
-        line = "测" * 29
-        with contextlib.redirect_stdout(output):
-            ui.note("开始")
-            ui.sub("✏️", line * 5)
-        self.assertEqual(output.getvalue().splitlines()[1:], [
-            f"      │ ✏️ {line}",
-            f"      │    {line}",
-            f"      │    {line}",
-            f"      │    {'测' * 26}...",
-        ])
-
-    def test_groups_connect_and_consecutive_subs_are_deduplicated(self):
-        ui = reporting.UI()
-        output = io.StringIO()
-        with contextlib.redirect_stdout(output), patch.object(
-            ui, "elapsed", side_effect=["00:02", "00:19", "00:29", "00:30"]
-        ):
-            ui.sub("🧪", "检查中…")
-            ui.sub("🧪", "检查中...")
-            ui.sub("✏️", "scripts/run_worker.py")
-            ui.note("检查结果已记录。")
-            ui.sub("✏️", "scripts/run_worker.py")
-            ui.sub("✏️", "scripts/run_worker.py")
-            ui.status("⏳", "思考/执行中 (2 步)...")
-            ui.note("测试通过。")
+        with contextlib.redirect_stdout(output), patch.object(ui, "elapsed", return_value="00:02"):
+            ui.sub("test", "running…")
+            ui.sub("test", "running...")
+            ui.sub("edit", "a.py")
+            ui.sub("edit", "a.py")
+            ui.note("**检查**\n\n`代码` " + "测" * 80)
+            ui.sub("edit", "a.py")
+            ui.note("  \n")
+            ui.note("x" * 300)
         self.assertEqual(output.getvalue().splitlines(), [
-            "00:02 │ 🧪 检查中...",
-            "      │ ✏️ scripts/run_worker.py",
-            "      │",
-            "00:19 │ 💬 检查结果已记录。",
-            "      │ ✏️ scripts/run_worker.py",
-            "      │",
-            "00:29 │ ⏳ 思考/执行中 (2 步)...",
-            "      │",
-            "00:30 │ 💬 测试通过。",
+            "00:02 [test] running...",
+            "00:02 [edit] a.py",
+            "00:02 [note] 检查 代码 " + "测" * 80,
+            "00:02 [edit] a.py",
+            "00:02 [note] " + "x" * (reporting.PROGRESS_LIMIT - 3) + "...",
         ])
+
 
     def test_thought_summary_auto_throttling_and_modes(self):
         with patch.object(time, "monotonic", return_value=100.0):
@@ -4029,9 +4012,8 @@ class RunnerUnitTests(unittest.TestCase):
         self.assertEqual(
             out.getvalue().splitlines(),
             [
-                "00:13 │ 💭 Inspecting signal teardown window",
-                "      │",
-                "00:20 │ 💬 已定位问题。",
+                "00:13 [thought] Inspecting signal teardown window",
+                "00:20 [note] 已定位问题。",
             ],
         )
 
@@ -4039,10 +4021,10 @@ class RunnerUnitTests(unittest.TestCase):
         ui_on = reporting.UI("on")
         out_on = io.StringIO()
         with contextlib.redirect_stdout(out_on), patch.object(ui_on, "elapsed", return_value="00:01"):
-            ui_on.thought("# " + ("长" * 40))
+            ui_on.thought("# " + ("长" * 300))
         lines_on = out_on.getvalue().splitlines()
         self.assertEqual(len(lines_on), 1)
-        self.assertTrue(lines_on[0].startswith("00:01 │ 💭 "))
+        self.assertTrue(lines_on[0].startswith("00:01 [thought] "))
         self.assertTrue(lines_on[0].endswith("..."))
 
         # --thinking off suppresses completely

@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import time
 
-from scripts.config import detect_codex_provider, resolve_bin
+from scripts.config import resolve_bin
 from scripts.reporting import (
     Ctx, TEST_BUILD_RE, UI, clean_progress_text, short_path, staged_report, worker_instructions,
     write_report,
@@ -17,10 +17,6 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     stage = ctx.stage_file
 
     cmd = [resolve_bin("codex"), "exec", "-C", ctx.repo]
-    auto_provider = detect_codex_provider() if a.include_user_config is None else ""
-    if auto_provider:
-        ctx.include_user_config = True
-        ui.status("ℹ️", f"检测到自定义 Codex provider ({auto_provider})，已自动保留用户配置", wrap=False)
     if not ctx.include_user_config:
         cmd.append("--ignore-user-config")
     if ctx.is_review:
@@ -37,7 +33,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         "-c", f"model_reasoning_effort={ctx.effort}",
         "-c", f"service_tier={a.tier}",
     ])
-    if auto_provider or a.thinking != "off":
+    if ctx.auto_provider or a.thinking != "off":
         cmd.extend(["-c", "model_reasoning_summary=concise"])
     if not ctx.is_review:
         cmd.extend(["-c", f"developer_instructions={worker_instructions(ctx)}"])
@@ -74,21 +70,20 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             st["steps"] += 1
             if iid:
                 completed_collab.add(iid)
-        action = {"spawn_agent": "委派", "send_input": "发送指令", "wait": "等待",
-                  "close_agent": "关闭"}.get(item.get("tool"), "协作")
-        status = "失败" if item.get("status") == "failed" else "完成" if completed else "中"
+        action = item.get("tool") or "collab"
+        status = "failed" if item.get("status") == "failed" else "completed" if completed else "running"
         states = item.get("agents_states") or {}
         count = len(item.get("receiver_thread_ids") or states)
-        targets = f" · {count} 个目标" if count else ""
+        targets = f" targets={count}" if count else ""
         if states:
             running = sum(agent.get("status") in ("running", "pending_init") for agent in states.values())
             done = sum(agent.get("status") == "completed" for agent in states.values())
             errors = sum(agent.get("status") in ("errored", "interrupted", "not_found") for agent in states.values())
-            targets = "".join(f" · {n} 个{label}" for n, label in (
-                (running, "运行中"), (done, "已完成"), (errors, "异常"),
+            targets = "".join(f" {label}={n}" for n, label in (
+                (running, "running"), (done, "completed"), (errors, "errors"),
             ) if n) or targets
         # Delegate prompts and returned messages belong only in the raw event log.
-        ui.sub("🤝", f"子代理 · {action}{status}{targets}")
+        ui.sub("agent", f"{action} status={status}{targets}")
 
     def flush_pending_note() -> None:
         if st["pending_note"]:
@@ -126,7 +121,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 if isinstance(cstr, str) and TEST_BUILD_RE.search(cstr):
                     ctx.active_tests.setdefault(item.get("id", ""), time.monotonic())
                     if (time.monotonic() - st["last_test_announce"]) >= 15.0:
-                        ui.sub("🧪", "运行测试/检查中…")
+                        ui.sub("test", "running")
                         st["last_test_announce"] = time.monotonic()
         elif etype == "item.completed":
             itype = item.get("type", "")
@@ -159,7 +154,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 if paths:
                     sig_str = ", ".join(dict.fromkeys(paths))
                     if sig_str != st["last_files_sig"]:
-                        ui.sub("✏️", sig_str)
+                        ui.sub("edit", sig_str)
                         st["last_files_sig"] = sig_str
             elif itype == "command_execution":
                 flush_pending_note()
@@ -169,7 +164,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 if iid in ctx.active_tests:
                     ctx.active_tests.pop(iid)
                     if rc_cmd not in (0, None):
-                        ui.sub("⚠️", f"测试未通过 (exit={rc_cmd})，继续修复…")
+                        ui.sub("warn", f"test failed (exit={rc_cmd}), fixing...")
                         st["last_test_announce"] = -1e9
             elif itype in ("mcp_tool_call", "web_search"):
                 flush_pending_note()
@@ -187,12 +182,12 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 emsg = ev.get("message") or err or str(ev)
             detail = str(emsg)
             ctx.record_status(f"{etype}: {detail}", error=True)
-            ui.status("⚠️", f"错误: {detail[:160]}")
+            ui.status("warn", f"error: {detail}")
         elif etype == "error":
             st["is_error"] = True  # A later turn.completed can confirm recovery.
             detail = str(ev.get("message") or ev)
             ctx.record_status(f"{etype}: {detail}", error=True)
-            ui.status("⚠️", f"重试/提示: {detail[:160]}")
+            ui.status("warn", f"retry: {detail}")
 
     def heartbeat() -> None:
         ui.heartbeat(a.heartbeat, st["steps"], ctx)

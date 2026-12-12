@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import contextlib
 import re
-import sys
 
 from scripts.config import WINDOWS, resolve_bin
 from scripts.reporting import (
-    Ctx, UI, clean_progress_text, content_text, extract_thinking, handle_tools, redact,
+    Ctx, UI, clean_progress_text, content_text, extract_thinking, handle_tools, print_warning,
     worker_instructions, write_report,
 )
 from scripts.runtime import RawSink, _is_batch, execute, jsonl_sink, private_prompt
@@ -53,7 +52,7 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         if msg:
             with ctx.stderr_file.open("a", encoding="utf-8") as fh:
                 fh.write(msg + "\n")
-            print(redact(msg), file=sys.stderr, flush=True)
+            print_warning(msg)
             return fork_rc, 0, ""
         resume_sid = match.group(1)
         ctx.record_session(resume_sid)
@@ -85,7 +84,7 @@ def run_kimi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             st["is_error"] = True
             msg = ev.get("message") or ev.get("content") or str(ev)
             ctx.record_status(str(msg), error=True)
-            ui.status("⚠️", f"错误: {str(msg)[:160]}")
+            ui.status("warn", f"error: {msg}")
             return
         if role == "tool":
             ctx.active_tests.pop(ev.get("tool_call_id"), None)

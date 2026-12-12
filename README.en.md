@@ -35,32 +35,23 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 
 Once installed, ask your host agent naturally (*"Have Codex fix the failing parser tests"*, *"Run an independent review with Qoder"*) or invoke `/agent-worker`.
 
-### Live Progress Stream
+### Live progress
 
-`run_worker.py` streams calm, human-readable milestones to the background task panel while keeping noisy shell output and the full final report isolated in `$d/out.md`:
+Each event uses one line with an ASCII tag. Notes follow the prompt language. The full report is saved in `out.md`.
 
 ```text
-🚀 Qoder · Step-5 (medium) · my-repo
-──────────────────────────────────────────────────
-00:02 │ 💬 我先检查这两个文件的内容。
-      │
-00:04 │ 💬 mul 返回了和，我会修正乘法并补充零值测试。
-      │ ✏️ src/math_ops.py
-      │ ✏️ tests/test_math.py
-      │
-00:06 │ 💬 修复完成，现在运行测试验证。
-      │ 🧪 运行测试/检查中...
-──────────────────────────────────────────────────
-00:09 │ ✅ 完成 · 5 步 · 0.27 credits
-      │    报告: /tmp/worker.qoder.A1b2C3/out.md
+[start] qoder Step-5 (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
+00:02 [note] I will fix mul and add a test for zero.
+00:04 [edit] src/math_ops.py
+00:05 [edit] tests/test_math.py
+00:06 [test] running
+00:09 [done] ok steps=5 credits=0.27 report=/tmp/worker.qoder.A1b2C3/out.md
 ```
-
-> Note: Built-in worker instructions (progress hints, write guardrails, and read-only review notices) automatically match English or Chinese based on the prompt language; runner terminal labels stay in Chinese by default.
 
 ## Features
 
 - **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all eight backends.
-- **Live progress**: raw streaming events are translated into `💬` commentary, `✏️` file edits, `🧪` test cues, `🤝` subagents, and 40-second heartbeats instead of noisy raw logs.
+- **Live progress**: Track notes, reasoning previews, edits, tests, subagents and heartbeats via `[note]`, `[thought]`, `[edit]`, `[test]`, `[agent]` and `[hb]`.
 - **Isolated raw logs and concise host context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin and MiniMax do not support fork; Kimi resolves the forked session ID automatically).
 - **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
@@ -99,7 +90,7 @@ In PowerShell, use the Windows Python launcher and pass the prompt as a string.
 py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' 'Reproduce the failing test, fix it, and run the affected tests.'
 ```
 
-Startup shows the absolute run directory and any explicit hard deadline. After 40 seconds without visible progress, heartbeats report test duration, recent events or how long the backend has been quiet. Devin reports when tool progress is unavailable pending session confirmation. Silence never terminates a run.
+Startup shows the absolute run directory and any explicit hard deadline. The first heartbeat follows 40 seconds without visible progress. During silence, intervals increase to 80 and then 120 seconds. New events or progress reset the interval. Set the base interval in seconds with `--heartbeat` or disable it with `--heartbeat 0`. Heartbeats report test duration, recent events or how long the backend has been quiet. Devin reports when tool progress is unavailable pending session confirmation. Silence never terminates a run.
 
 Omit `-d` in either shell to use a new directory in the system temp folder. Open the exact report path printed in the success summary. Use `-d` to choose where the runner saves logs and session information.
 

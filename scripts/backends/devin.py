@@ -193,7 +193,7 @@ def run_devin(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     def warn_db_once(exc: Exception) -> None:
         if not st["db_warned"]:
             st["db_warned"] = True
-            ui.status("⚠️", f"Devin 会话数据库读取异常: {str(exc)[:160]}")
+            ui.status("warn", f"Devin session database error: {exc}")
 
     def first_input(conn: sqlite3.Connection, sid: str, chain: list[str]) -> tuple[str, str]:
         for start in range(0, len(chain), 64):

@@ -34,7 +34,7 @@ def _minimax_startup_busy(ctx: Ctx, rc: int, lock_event: bool, stderr_start: int
 
 def _minimax_backoff(ctx: Ctx, ui: UI) -> bool:
     delay = random.uniform(0.5, 1.5)
-    ui.status("🔁", f"MiniMax 启动时 SQLite 被锁定，{delay:.1f}s 后重试一次")
+    ui.status("info", f"MiniMax SQLite busy, retry in {delay:.1f}s")
     if ctx.deadline is not None:
         delay = min(delay, max(0.0, ctx.deadline - time.monotonic()))
     try:
@@ -178,7 +178,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                             st["announced_tools"].add(tid)
                             rp = short_path(str(fp), ctx.repo)
                             if rp != st["last_files_sig"]:
-                                ui.sub("✏️", rp)
+                                ui.sub("edit", rp)
                                 st["last_files_sig"] = rp
                     elif tname in LOWERCASE_BASH_TOOLS:
                         cstr = tinp.get("command", "")
@@ -186,18 +186,18 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                             st["announced_tools"].add(tid)
                             ctx.active_tests.setdefault(tid, time.monotonic())
                             if (time.monotonic() - st["last_test_announce"]) >= 15.0:
-                                ui.sub("🧪", "运行测试/检查中…")
+                                ui.sub("test", "running")
                                 st["last_test_announce"] = time.monotonic()
                     elif tname in LOWERCASE_TASK_TOOLS:
                         st["announced_tools"].add(tid)
                         desc = tinp.get("description") or tinp.get("agent") or tinp.get("subagent_type") or "subagent"
-                        ui.sub("🤝", f"子代理: {desc}")
+                        ui.sub("agent", str(desc))
 
                 if tid in ctx.active_tests and (etype == "item.completed" or tc.get("status") in (2, 3)):
                     ctx.active_tests.pop(tid)
                     rc_cmd = _minimax_exit_code(tc)
                     if rc_cmd not in (0, None):
-                        ui.sub("⚠️", f"测试未通过 (exit={rc_cmd})，继续修复…")
+                        ui.sub("warn", f"test failed (exit={rc_cmd}), fixing...")
                         st["last_test_announce"] = -1e9
             return
 
@@ -213,7 +213,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
             st["is_error"] = True
             detail = _minimax_error_text(ev.get("error") or ev.get("message") or ev)
             ctx.record_status(f"{etype}: {detail}", error=True)
-            ui.status("⚠️", f"错误: {detail[:160]}")
+            ui.status("warn", f"error: {detail}")
             return
 
         if etype == "exec.completed":
@@ -229,7 +229,7 @@ def run_minimax(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 st["is_error"] = True
                 detail = _minimax_error_text(res.get("error") or status)
                 ctx.record_status(f"exec.completed ({status}): {detail}", error=True)
-                ui.status("⚠️", f"MiniMax 错误 ({status}): {detail[:160]}")
+                ui.status("warn", f"MiniMax error ({status}): {detail}")
             else:
                 ctx.work_started = True
                 res_sid = res.get("sessionId") or ev_sid

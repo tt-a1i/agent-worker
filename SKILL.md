@@ -52,7 +52,7 @@ py -3 $runner codex -C $repo 'Fix old tags reappearing after saving twice. Prese
 
 Write mode permits edits. The default prompt asks workers to avoid commits, pushes, credential access, unrequested installs and in-repo reports unless explicitly authorized. Use a sandbox for enforced limits.
 
-Startup prints the run directory. Omit `-d` for a fresh temp directory or choose a new external directory per run. `-o` overrides `out.md`. Use the 40-second heartbeats to monitor activity. Silence alone does not imply a hang. After a host timeout, check whether the worker is still running before starting another.
+Startup prints the run directory. Omit `-d` for a fresh temp directory or choose a new external directory per run. `-o` overrides `out.md`. Single-line `[hb]` updates back off from 40 to 80 to 120 seconds during silence and reset on progress. Silence alone does not imply a hang. After a host timeout, check whether the worker is still running before starting another.
 
 ## Review-and-Fix
 

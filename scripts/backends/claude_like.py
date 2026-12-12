@@ -134,7 +134,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     if fp:
                         rp = short_path(fp, ctx.repo)
                         if rp != st["last_files_sig"]:
-                            ui.sub("✏️", rp)
+                            ui.sub("edit", rp)
                             st["last_files_sig"] = rp
                 elif tname in BASH_TOOLS:
                     cstr = tinp.get("command", "")
@@ -142,11 +142,11 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                         if tid:
                             ctx.active_tests.setdefault(tid, time.monotonic())
                         if (time.monotonic() - st["last_test_announce"]) >= 15.0:
-                            ui.sub("🧪", "运行测试/检查中…")
+                            ui.sub("test", "running")
                             st["last_test_announce"] = time.monotonic()
                 elif tname in TASK_TOOLS:
                     desc = tinp.get("description") or tinp.get("subagent_type") or "subagent"
-                    ui.sub("🤝", f"子代理: {desc}")
+                    ui.sub("agent", str(desc))
 
         elif etype == "user":
             for block in (ev.get("message") or {}).get("content") or []:
@@ -169,7 +169,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 detail = str(ev.get("subtype") or ev.get("error") or ev.get("result") or "unknown error")
                 summary = f"{detail}\n{ev.get('result', '')}\n{ev.get('errors', '')}"
                 ctx.record_status(summary, error=True)
-                ui.status("⚠️", f"{ctx.title} 错误: {detail[:160]}")
+                ui.status("warn", f"{ctx.title} error: {detail}")
             else:
                 ctx.record_status(f"result: {ev.get('subtype') or 'success'}")
 
@@ -193,6 +193,6 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     if backend == "qoder" and ctx.stderr_file.exists():
         for eline in ctx.stderr_file.read_text(encoding="utf-8", errors="replace").splitlines():
             if "not available right now" in eline:
-                ui.status("⚠️", f"模型回退: {eline.strip()}")
+                ui.status("warn", f"model fallback: {eline.strip()}")
 
     return rc, st["steps"], fmt_cost(st["total_cost_usd"], st["total_credits"])

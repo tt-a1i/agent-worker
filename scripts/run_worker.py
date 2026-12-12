@@ -27,7 +27,7 @@ from scripts.config import (
     _BackendNotFound, _missing_bin_message, allowed_backends, detect_codex_provider, load_local_config,
     resolve_bin, resolve_user_config,
 )
-from scripts.reporting import Ctx, RULE_LINE, UI, finish_run, log_error, safe_print, write_report
+from scripts.reporting import Ctx, UI, finish_run, log_error, safe_print, write_report
 from scripts.runtime import nested_host_env_keys, probe_version, read_stdin_nonblocking
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
@@ -81,9 +81,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ephemeral", "--no-session-persistence", dest="ephemeral", action="store_true",
                     help="No reusable session (codex/claude/qoder/pi/opencode only; never with --resume/--fork)")
     ap.add_argument("--thinking", choices=("auto", "on", "off"), default="auto",
-                    help="Single-line 💭 reasoning preview (codex/claude/qoder/devin/minimax/pi/opencode): "
-                         "auto (after 12s without 💬), on, or off")
-    ap.add_argument("--heartbeat", type=int, default=40, help="Seconds of silence before printing a heartbeat")
+                    help="Single-line [thought] preview (codex/claude/qoder/devin/minimax/pi/opencode): "
+                         "auto (after 12s without a note or thought), on, or off")
+    ap.add_argument("--heartbeat", type=int, default=40,
+                    help="Base heartbeat interval in seconds (default 40, backs off to 3x during silence, 0 disables)")
     ap.add_argument("prompt", nargs="?", default="", help="Prompt text (reads UTF-8 stdin if omitted)")
     return ap
 
@@ -230,32 +231,26 @@ def main() -> int:
         log_error(ctx, msg, mode="w")
         return finish_run(ctx, ui, 2)
 
-    mode_label = ctx.mode
-    if args.resume or args.fork:
-        mode_label += f":{(args.resume or args.fork)[:8]}"
-
-    meta_parts = []
-    if ctx.effort:
-        meta_parts.append(ctx.effort)
+    effort = f" ({ctx.effort})" if ctx.effort else ""
+    start = f"[start] {ctx.backend} {ctx.model or 'default'}{effort}"
+    if ctx.backend == "codex" and args.include_user_config is None:
+        ctx.auto_provider = detect_codex_provider()
+        if ctx.auto_provider:
+            ctx.include_user_config = True
+            start += f" provider={ctx.auto_provider} user_config=auto"
     if ctx.backend == "codex" and args.tier != "default":
-        meta_parts.append(args.tier)
-    if mode_label != "exec":
-        meta_parts.append(mode_label)
+        start += f" tier={args.tier}"
+    if ctx.mode != "exec":
+        start += f" mode={ctx.mode}"
     if ctx.review_protection:
-        meta_parts.append(ctx.review_protection)
+        start += f" protection={ctx.review_protection}"
     if args.strict_read_only:
-        meta_parts.append("strict-read-only")
+        start += " strict=true"
     if args.ephemeral:
-        meta_parts.append("ephemeral")
-
-    model_display = ctx.model or "default"
-    if meta_parts:
-        safe_print(f"🚀 {ctx.title} · {model_display} ({' · '.join(meta_parts)}) · {ctx.repo_name}")
-    else:
-        safe_print(f"🚀 {ctx.title} · {model_display} · {ctx.repo_name}")
-    limit = f" · 硬时限 {args.timeout:g}s" if args.timeout is not None else ""
-    safe_print(f"运行目录: {ctx.out_dir}{limit}")
-    ui.last_print = safe_print(RULE_LINE)
+        start += " ephemeral=true"
+    if args.timeout is not None:
+        start += f" timeout={args.timeout:g}s"
+    ui.last_print = safe_print(f"{start} repo={ctx.repo_name} dir={ctx.out_dir}")
 
     rc = 2
     steps = 0

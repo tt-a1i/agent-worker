@@ -24,7 +24,7 @@ import uuid
 from ctypes import wintypes
 
 from scripts.config import NESTED_HOST_ENV, WINDOWS, _missing_bin_message
-from scripts.reporting import ANSI_RE, Ctx, log_error, redact, write_private_text
+from scripts.reporting import ANSI_RE, Ctx, log_error, print_warning, write_private_text
 
 CANCEL_GRACE = 5.0
 DRAIN_DEADLINE = 0.5
@@ -500,7 +500,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                 msg = f"❌ 启动失败 {cmd[0]}: {exc}"
                 rc = 2 if isinstance(exc, _WindowsLaunchError) else 127
             err_out.write(msg + "\n")
-            print(redact(msg), file=sys.stderr, flush=True)
+            print_warning(msg)
             return rc
 
         pgid = proc.pid
