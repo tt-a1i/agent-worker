@@ -247,7 +247,7 @@ MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误�
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/run_worker.py
+python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
 ```
 
 测试使用临时 mock 可执行文件与临时 SQLite 数据库，不会调用真实模型。CI 在 Linux、macOS 和 Windows 上分别测试 Python 3.10 和 3.13，最低支持版本 3.9 不在当前矩阵内。
@@ -262,7 +262,11 @@ agent-worker/
 ├── assets/
 │   └── cover.png            # README 封面（来自 LiuShengyu-Tech/chatgpt-desktop-mcp，MIT）
 ├── scripts/
-│   └── run_worker.py        # 统一执行器（仅标准库）
+│   ├── run_worker.py        # 唯一 CLI 入口、参数校验与调度
+│   ├── config.py            # 后端能力、可执行文件与配置检测
+│   ├── runtime.py           # 子进程、信号与管道
+│   ├── reporting.py         # 进度、运行记录与报告验收
+│   └── backends/            # 七个适配模块，Claude 与 Qoder 共用一个
 ├── tests/
 │   └── test_run_worker.py   # 端到端单元测试
 ├── README.md

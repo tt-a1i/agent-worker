@@ -249,7 +249,7 @@ When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/c
 
 ```bash
 python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/run_worker.py
+python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
 ```
 
 Tests use temporary mock executables and a temporary SQLite database; no real model is called. CI covers Python 3.10 and 3.13 on Linux, macOS and Windows. The supported minimum of 3.9 is outside the current matrix.
@@ -264,7 +264,11 @@ agent-worker/
 ├── assets/
 │   └── cover.png            # README cover (from LiuShengyu-Tech/chatgpt-desktop-mcp, MIT)
 ├── scripts/
-│   └── run_worker.py        # Unified runner (stdlib only)
+│   ├── run_worker.py        # CLI entry point, validation and dispatch
+│   ├── config.py            # Capabilities, executable lookup and configuration
+│   ├── runtime.py           # Processes, signals and pipes
+│   ├── reporting.py         # Progress, run records and report validation
+│   └── backends/            # Seven adapters, with one shared by Claude and Qoder
 ├── tests/
 │   └── test_run_worker.py   # End-to-end unit tests
 ├── README.md

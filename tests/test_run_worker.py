@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib.util
 import io
 import json
 import os
@@ -22,6 +21,12 @@ from unittest.mock import ANY, Mock, call, patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "run_worker.py"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts import config as worker_config
+from scripts import reporting, run_worker, runtime
+from scripts.backends import codex, devin, kimi, minimax, opencode
 
 MOCK_HEADER = """#!/usr/bin/env python3
 import json, os, signal, sqlite3, subprocess, sys, time
@@ -3140,24 +3145,17 @@ print(json.dumps({"type": "turn.completed"}))
 
 
 class RunnerUnitTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        spec = importlib.util.spec_from_file_location("run_worker", SCRIPT)
-        cls.worker = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.worker)
-
     def test_heartbeat_tracks_silent_events_tests_and_unconfirmed_devin(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
-            args = worker.build_parser().parse_args(["codex", "-d", temp])
-            ctx = worker.Ctx(args, False, False)
-            ui = worker.UI()
+            args = run_worker.build_parser().parse_args(["codex", "-d", temp])
+            ctx = reporting.Ctx(args, False, False)
+            ui = reporting.UI()
             self.assertEqual(args.heartbeat, 40)
             self.assertIsNone(args.timeout)
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 clock.return_value = 34
-                sink = worker.jsonl_sink(ctx, io.StringIO(), lambda ev: None)
+                sink = runtime.jsonl_sink(ctx, io.StringIO(), lambda ev: None)
                 sink.feed(b'{"type":"turn.started"}\n')
                 clock.return_value = 39
                 ui.heartbeat(40, 2, ctx)
@@ -3183,10 +3181,9 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertIn("Devin 会话尚未确认 · 暂时无法获取工具进度", lines)
 
     def test_codex_heartbeat_test_duration_ends_on_completion(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
-            args = worker.build_parser().parse_args(["codex", "-d", temp, "--ignore-user-config"])
-            ctx = worker.Ctx(args, False, False)
+            args = run_worker.build_parser().parse_args(["codex", "-d", temp, "--ignore-user-config"])
+            ctx = reporting.Ctx(args, False, False)
 
             def launch(ctx, cmd, *, sink, heartbeat, **kwargs):
                 sink.feed(b'{"type":"item.started","item":{"type":"command_execution","id":"t","command":"pytest"}}\n')
@@ -3199,17 +3196,16 @@ class RunnerUnitTests(unittest.TestCase):
                 return 0
 
             output = io.StringIO()
-            with patch.object(worker, "resolve_bin", return_value="codex"), \
-                    patch.object(worker, "execute", side_effect=launch), contextlib.redirect_stdout(output):
-                self.assertEqual(worker.run_codex(ctx, worker.UI())[:2], (0, 1))
+            with patch.object(codex, "resolve_bin", return_value="codex"), \
+                    patch.object(codex, "execute", side_effect=launch), contextlib.redirect_stdout(output):
+                self.assertEqual(codex.run_codex(ctx, reporting.UI())[:2], (0, 1))
             self.assertIn("测试运行中 1m12s", output.getvalue())
             self.assertIn("已执行 1 步 · 最近事件 40s 前", output.getvalue())
 
     def test_minimax_backoff_respects_deadline_and_cancellation(self):
-        worker = self.worker
         for stop in ("canceled", "timed_out", "interrupt", "deadline", "different_error"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory() as temp:
-                ctx = worker.Ctx(worker.build_parser().parse_args(["minimax", "-d", temp]), False, False)
+                ctx = reporting.Ctx(run_worker.build_parser().parse_args(["minimax", "-d", temp]), False, False)
                 ctx.stderr_file.write_text("SQLITE_BUSY", encoding="utf-8")
                 ctx.deadline = 10.25 if stop == "deadline" else None
 
@@ -3225,11 +3221,11 @@ class RunnerUnitTests(unittest.TestCase):
 
                 with patch.object(time, "monotonic", return_value=10) as clock, \
                         patch.object(time, "sleep", side_effect=pause) as sleep, \
-                        patch.object(worker.random, "uniform", return_value=1.2) as uniform, \
-                        patch.object(worker, "resolve_bin", return_value="mcode"), \
-                        patch.object(worker, "execute", side_effect=launch) as execute, \
+                        patch.object(minimax.random, "uniform", return_value=1.2) as uniform, \
+                        patch.object(minimax, "resolve_bin", return_value="mcode"), \
+                        patch.object(minimax, "execute", side_effect=launch) as execute, \
                         contextlib.redirect_stdout(io.StringIO()):
-                    worker.run_minimax(ctx, worker.UI())
+                    minimax.run_minimax(ctx, reporting.UI())
                 if stop in ("canceled", "timed_out"):
                     uniform.assert_not_called()
                     sleep.assert_not_called()
@@ -3242,23 +3238,21 @@ class RunnerUnitTests(unittest.TestCase):
                 self.assertIsNone(ctx.failure_kind)
 
     def test_long_elapsed_timeout_ignores_late_teardown_events(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp, patch.object(time, "monotonic", return_value=0) as clock:
-            ctx = worker.Ctx(worker.build_parser().parse_args(["codex", "-d", temp]), False, False)
+            ctx = reporting.Ctx(run_worker.build_parser().parse_args(["codex", "-d", temp]), False, False)
             ctx.record_session("s")
             clock.return_value = 580
             ctx.record_progress()
             clock.return_value = 650
             ctx.timed_out = True
             ctx.record_progress()
-            action = worker.failure_action(ctx, 1, "")
+            action = reporting.failure_action(ctx, 1, "")
             self.assertIn("精简交接", action)
             self.assertNotIn("--resume", action)
-            self.assertTrue(worker.write_failure(ctx, 124, "超时", 1, "10:50", action, ""))
+            self.assertTrue(reporting.write_failure(ctx, 124, "超时", 1, "10:50", action, ""))
             self.assertIn("最后有效进展距终止: 1m10s", ctx.failure_file.read_text(encoding="utf-8"))
 
     def test_opencode_edit_paths_unified_diff(self):
-        worker = self.worker
         diff = (
             "--- a/src/foo.py\t2026-01-01\n"
             "+++ b/src/foo.py\n"
@@ -3268,44 +3262,42 @@ class RunnerUnitTests(unittest.TestCase):
             "+++ plain.py\n"
         )
         self.assertEqual(
-            worker._opencode_edit_paths({"patchText": diff}),
+            opencode._opencode_edit_paths({"patchText": diff}),
             ["src/foo.py", "new.py", "plain.py"],
         )
-        self.assertEqual(worker._opencode_edit_paths({"filePath": "x.py"}), ["x.py"])
-        self.assertEqual(worker._opencode_edit_paths({"filePath": ""}), [])
+        self.assertEqual(opencode._opencode_edit_paths({"filePath": "x.py"}), ["x.py"])
+        self.assertEqual(opencode._opencode_edit_paths({"filePath": ""}), [])
 
     @unittest.skipIf(os.name == "nt", "POSIX fallback paths")
     def test_opencode_fallback_includes_usr_local_bin(self):
-        self.assertIn("/usr/local/bin/opencode", self.worker.FALLBACK_BINS["opencode"])
+        self.assertIn("/usr/local/bin/opencode", worker_config.FALLBACK_BINS["opencode"])
 
     def test_failure_after_output_directory_was_cleaned(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             outdir = pathlib.Path(temp) / "out"
-            args = worker.build_parser().parse_args(["codex", "-d", str(outdir)])
-            ctx = worker.Ctx(args, False, False)
+            args = run_worker.build_parser().parse_args(["codex", "-d", str(outdir)])
+            ctx = reporting.Ctx(args, False, False)
             ctx.record_session("confirmed")
             ctx.sid_file.unlink()
             outdir.rmdir()
             with contextlib.redirect_stdout(io.StringIO()):
-                rc = worker.finish_run(ctx, worker.UI(), 7)
+                rc = reporting.finish_run(ctx, reporting.UI(), 7)
             self.assertEqual(rc, 7)
             self.assertEqual(ctx.exit_file.read_text(), "7\n")
             self.assertEqual(ctx.sid_file.read_text(), "confirmed\n")
             self.assertIn("无法读取", ctx.failure_file.read_text(encoding="utf-8"))
 
     def test_codex_provider_detection_with_stdlib_and_fallback_parsers(self):
-        worker = self.worker
         parsers = {"fallback": None}
-        if worker.tomllib is not None:
-            parsers["tomllib"] = worker.tomllib
+        if worker_config.tomllib is not None:
+            parsers["tomllib"] = worker_config.tomllib
         with tempfile.TemporaryDirectory() as temp:
             codex_home = pathlib.Path(temp) / ".codex"
             codex_home.mkdir()
             config = codex_home / "config.toml"
             for parser_name, parser in parsers.items():
                 with patch.dict(os.environ, {"CODEX_HOME": "", "HOME": temp, "USERPROFILE": temp}), \
-                        patch.object(worker, "tomllib", parser):
+                        patch.object(worker_config, "tomllib", parser):
                     for source, expected in (
                         ('# model_provider = "ignored"\n"model_provider" = "magpie#test" # trailing', "magpie#test"),
                         ('notify = [\n "command", # comment\n]\nopenai_base_url = "https://relay.example"', "openai_base_url"),
@@ -3348,7 +3340,7 @@ class RunnerUnitTests(unittest.TestCase):
                     ):
                         with self.subTest(parser=parser_name, source=source):
                             config.write_bytes(source.encode("utf-8"))
-                            self.assertEqual(worker.detect_codex_provider(), expected)
+                            self.assertEqual(worker_config.detect_codex_provider(), expected)
                     # TOML 1.1 (Python 3.15+ tomllib) allows trailing commas in inline tables; TOML 1.0 fallback rejects them.
                     trailing_comma = 'model_provider = "custom"\na = {b = 1,}'
                     config.write_bytes(trailing_comma.encode("utf-8"))
@@ -3361,22 +3353,21 @@ class RunnerUnitTests(unittest.TestCase):
                         except ValueError:
                             expected_tc = ""
                     with self.subTest(parser=parser_name, source=trailing_comma):
-                        self.assertEqual(worker.detect_codex_provider(), expected_tc)
+                        self.assertEqual(worker_config.detect_codex_provider(), expected_tc)
 
     def test_nested_host_env_case_matching_and_backend_scope(self):
         env = {"ClaudeCode": "parent", "CLAUDECODE": "another", "CLAUDE_CODE_session_ID": "sid",
                "ANTHROPIC_API_KEY": "keep", "qoder_agent_sdk_entrypoint": "sdk"}
         for windows in (False, True):
-            with self.subTest(windows=windows), patch.object(self.worker, "WINDOWS", windows):
-                self.assertCountEqual(self.worker.nested_host_env_keys("claude", env),
+            with self.subTest(windows=windows), patch.object(runtime, "WINDOWS", windows):
+                self.assertCountEqual(runtime.nested_host_env_keys("claude", env),
                                       ("ClaudeCode", "CLAUDECODE", "CLAUDE_CODE_session_ID") if windows else ("CLAUDECODE",))
-                self.assertEqual(self.worker.nested_host_env_keys("qoder", env),
+                self.assertEqual(runtime.nested_host_env_keys("qoder", env),
                                  ["qoder_agent_sdk_entrypoint"] if windows else [])
                 for backend in ("codex", "kimi", "devin", None):
-                    self.assertEqual(self.worker.nested_host_env_keys(backend, env), [])
+                    self.assertEqual(runtime.nested_host_env_keys(backend, env), [])
 
     def test_windows_backend_lookup_skips_implicit_current_directory(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             current, on_path, outdir = (root / name for name in ("current", "bin", "output"))
@@ -3390,14 +3381,14 @@ class RunnerUnitTests(unittest.TestCase):
             old_cwd = os.getcwd()
             try:
                 os.chdir(current)
-                with patch.dict(os.environ, env, clear=True), patch.object(worker, "WINDOWS", True), \
-                        patch.dict(worker.FALLBACK_BINS, {"codex": []}), patch.object(sys, "argv", argv), \
+                with patch.dict(os.environ, env, clear=True), patch.object(worker_config, "WINDOWS", True), \
+                        patch.dict(worker_config.FALLBACK_BINS, {"codex": []}), patch.object(sys, "argv", argv), \
                         patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")):
                     for override in ("", str(root / "missing.exe")):
                         with self.subTest(override=override), \
                                 patch.dict(os.environ, {"AGENT_WORKER_CODEX_BIN": override}), \
                                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                            self.assertEqual(worker.main(), 127)
+                            self.assertEqual(run_worker.main(), 127)
                             self.assertEqual((outdir / "exit").read_text(encoding="utf-8").strip(), "127")
                             self.assertIn(override or "codex", (outdir / "stderr.log").read_text(encoding="utf-8"))
 
@@ -3405,20 +3396,19 @@ class RunnerUnitTests(unittest.TestCase):
                     batch = on_path / "codex.cmd"
                     exe.touch()
                     batch.touch()
-                    self.assertEqual(pathlib.Path(worker.resolve_bin("codex")), batch)
+                    self.assertEqual(pathlib.Path(worker_config.resolve_bin("codex")), batch)
                     batch.unlink()
-                    self.assertEqual(pathlib.Path(worker.resolve_bin("codex")), exe)
+                    self.assertEqual(pathlib.Path(worker_config.resolve_bin("codex")), exe)
                     exe.unlink()
                     fallback = root / "fallback.exe"
                     fallback.touch()
-                    with patch.dict(worker.FALLBACK_BINS, {"codex": [str(fallback)]}):
-                        self.assertEqual(pathlib.Path(worker.resolve_bin("codex")), fallback)
+                    with patch.dict(worker_config.FALLBACK_BINS, {"codex": [str(fallback)]}):
+                        self.assertEqual(pathlib.Path(worker_config.resolve_bin("codex")), fallback)
             finally:
                 os.chdir(old_cwd)
 
     @unittest.skipUnless(os.name == "nt", "Windows Devin installation paths")
     def test_windows_devin_cli_bin_fallbacks(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
             "LOCALAPPDATA": temp, "PATH": "", "AGENT_WORKER_DEVIN_BIN": "", "CLI_WORKER_DEVIN_BIN": "",
         }):
@@ -3427,12 +3417,11 @@ class RunnerUnitTests(unittest.TestCase):
             for ext in ("exe", "cmd"):
                 path = bin_dir / f"devin.{ext}"
                 path.touch()
-                self.assertEqual(pathlib.Path(worker.resolve_bin("devin")), path)
+                self.assertEqual(pathlib.Path(worker_config.resolve_bin("devin")), path)
                 path.unlink()
 
     @unittest.skipUnless(os.name == "nt", "Windows OpenCode installation paths")
     def test_windows_opencode_cli_bin_fallbacks(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {
             "USERPROFILE": temp, "PATH": "", "AGENT_WORKER_OPENCODE_BIN": "", "CLI_WORKER_OPENCODE_BIN": "",
         }):
@@ -3442,12 +3431,11 @@ class RunnerUnitTests(unittest.TestCase):
                     path = pathlib.Path(temp) / install / "bin" / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.touch()
-                    self.assertEqual(pathlib.Path(worker.resolve_bin("opencode")), path)
+                    self.assertEqual(pathlib.Path(worker_config.resolve_bin("opencode")), path)
                     path.unlink()
 
     @unittest.skipIf(os.name == "nt", "POSIX executable mode bits")
     def test_backend_lookup_prefers_executable_path_and_fallback_over_non_executable(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             (root / "codex").touch(mode=0o600)
@@ -3458,37 +3446,35 @@ class RunnerUnitTests(unittest.TestCase):
             for path in (executable, fallback):
                 path.touch(mode=0o700)
             with patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, (root, later)))}, clear=True), \
-                    patch.dict(worker.FALLBACK_BINS, {"codex": [str(fallback)]}):
-                self.assertEqual(worker.resolve_bin("codex"), str(executable))
+                    patch.dict(worker_config.FALLBACK_BINS, {"codex": [str(fallback)]}):
+                self.assertEqual(worker_config.resolve_bin("codex"), str(executable))
                 executable.unlink()
-                self.assertEqual(worker.resolve_bin("codex"), str(fallback))
+                self.assertEqual(worker_config.resolve_bin("codex"), str(fallback))
 
     def test_windows_batch_rejects_unc_working_directory(self):
-        worker = self.worker
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "WINDOWS", True), \
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "WINDOWS", True), \
                 patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")), \
                 contextlib.redirect_stderr(io.StringIO()):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log")
             for cwd in (r"\\server\share\checkout", "//server/share/checkout", None):
                 with self.subTest(cwd=cwd), patch.object(os, "getcwd", return_value=r"\\server\share\inherited"):
-                    rc = worker.execute(ctx, [r"C:\tools\worker.cmd"], cwd=cwd, sink=worker.RawSink())
+                    rc = runtime.execute(ctx, [r"C:\tools\worker.cmd"], cwd=cwd, sink=runtime.RawSink())
                     self.assertEqual(rc, 2)
                     log = ctx.stderr_file.read_text(encoding="utf-8")
                     self.assertIn("cmd.exe 不支持 UNC 工作目录", log)
                     self.assertIn(cwd or r"\\server\share\inherited", log)
 
     def test_windows_batch_launch_filters_explicit_env_without_changing_caller(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             script = pathlib.Path(temp) / "mock.cmd"
             script.touch()
             env = {"SystemRoot": temp, "ClaudeCode": "parent", "cLaUdEcOdE": "duplicate",
                    "PythonUtf8": "0", "PythonIoEncoding": "cp1252", "QODER_SDK_ACCESS_TOKEN": "keep"}
             original = env.copy()
-            with patch.object(worker, "WINDOWS", True), patch.object(worker, "_WindowsJob"), \
-                    patch.object(worker, "_resume_windows_process"), patch.object(subprocess, "Popen") as spawn, \
+            with patch.object(runtime, "WINDOWS", True), patch.object(runtime, "_WindowsJob"), \
+                    patch.object(runtime, "_resume_windows_process"), patch.object(subprocess, "Popen") as spawn, \
                     patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True):
-                worker._popen_worker([str(script)], backend="claude", cwd=temp, env=env)
+                runtime._popen_worker([str(script)], backend="claude", cwd=temp, env=env)
             child = spawn.call_args.kwargs["env"]
             self.assertEqual(env, original)
             self.assertNotIn("CLAUDECODE", {key.upper() for key in child})
@@ -3498,20 +3484,18 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.kwargs["executable"], os.path.join(temp, "System32", "cmd.exe"))
 
     def test_windows_job_creation_failure_prevents_launch(self):
-        worker = self.worker
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "WINDOWS", True), \
-                patch.object(worker, "_WindowsJob", side_effect=OSError("job unavailable")), \
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "WINDOWS", True), \
+                patch.object(runtime, "_WindowsJob", side_effect=OSError("job unavailable")), \
                 patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")), \
                 contextlib.redirect_stderr(io.StringIO()):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log")
-            rc = worker.execute(ctx, [r"C:\tools\worker.exe"], sink=worker.RawSink())
+            rc = runtime.execute(ctx, [r"C:\tools\worker.exe"], sink=runtime.RawSink())
             self.assertEqual(rc, 2)
             log = ctx.stderr_file.read_text(encoding="utf-8")
             self.assertIn("Windows Job Object", log)
             self.assertIn("job unavailable", log)
 
     def test_windows_job_assignment_precedes_resume_and_failure_kills_child(self):
-        worker = self.worker
         cmd = [r"C:\tools\worker.exe"]
         process_group = 0x200
         for assignment_fails in (False, True):
@@ -3522,15 +3506,15 @@ class RunnerUnitTests(unittest.TestCase):
                 proc.pid = 123
                 if assignment_fails:
                     job.attach.side_effect = PermissionError("assignment rejected")
-                with patch.object(worker, "WINDOWS", True), patch.object(worker, "_WindowsJob", ops.job), \
+                with patch.object(runtime, "WINDOWS", True), patch.object(runtime, "_WindowsJob", ops.job), \
                         patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", process_group, create=True), \
                         patch.object(subprocess, "Popen", ops.spawn), \
-                        patch.object(worker, "_resume_windows_process", ops.resume):
+                        patch.object(runtime, "_resume_windows_process", ops.resume):
                     if assignment_fails:
                         with self.assertRaisesRegex(OSError, "assignment rejected"):
-                            worker._popen_worker(cmd)
+                            runtime._popen_worker(cmd)
                     else:
-                        self.assertEqual(worker._popen_worker(cmd), (proc, job))
+                        self.assertEqual(runtime._popen_worker(cmd), (proc, job))
 
                 expected = [call.job(), call.spawn(cmd, creationflags=process_group | 0x04, env=ANY),
                             call.job().attach(proc)]
@@ -3542,71 +3526,70 @@ class RunnerUnitTests(unittest.TestCase):
                 self.assertEqual(ops.mock_calls, expected)
 
     def test_windows_execute_sets_utf8_for_python_child_stdout(self):
-        worker = self.worker
         popen = subprocess.Popen
 
         def launch(cmd, *, creationflags, **kwargs):
             return popen(cmd, **kwargs)
 
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "WINDOWS", True), \
-                patch.object(worker, "_WindowsJob"), patch.object(worker, "_resume_windows_process"), \
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "WINDOWS", True), \
+                patch.object(runtime, "_WindowsJob"), patch.object(runtime, "_resume_windows_process"), \
                 patch.object(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200, create=True), \
                 patch.object(subprocess, "Popen", side_effect=launch), \
                 patch.dict(os.environ, {"PYTHONUTF8": "0", "PYTHONIOENCODING": "cp1252:strict", "MOCK_VALUE": "kept"}):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
-            sink = worker.RawSink()
+            sink = runtime.RawSink()
             child = (
                 "import json, os, sys; assert sys.flags.utf8_mode == 1; "
                 "print(json.dumps([os.environ['MOCK_VALUE'], '\\u62a5\\U0001f680'], ensure_ascii=False))"
             )
-            rc = worker.execute(ctx, [sys.executable, "-c", child], sink=sink)
+            rc = runtime.execute(ctx, [sys.executable, "-c", child], sink=sink)
             self.assertEqual(rc, 0, ctx.stderr_file.read_text(encoding="utf-8"))
             self.assertEqual(json.loads(sink.data.decode("utf-8")), ["kept", "报🚀"])
             self.assertEqual(os.environ["PYTHONIOENCODING"], "cp1252:strict")
 
     def test_short_path_handles_windows_drive_roots_and_temp_dir(self):
-        with patch.object(self.worker.tempfile, "gettempdir", return_value=r"C:\Users\Me\Temp"):
-            self.assertEqual(self.worker.short_path(r"c:\REPO\src\测试.py", r"C:\repo"), r"src\测试.py")
-            self.assertEqual(self.worker.short_path(r"C:\Code\file.py", "c:\\"), r"Code\file.py")
-            self.assertEqual(self.worker.short_path(r"D:\code\src\main.py", r"C:\repo"),
+        with patch.object(tempfile, "gettempdir", return_value=r"C:\Users\Me\Temp"):
+            self.assertEqual(reporting.short_path(r"c:\REPO\src\测试.py", r"C:\repo"), r"src\测试.py")
+            self.assertEqual(reporting.short_path(r"C:\Code\file.py", "c:\\"), r"Code\file.py")
+            self.assertEqual(reporting.short_path(r"D:\code\src\main.py", r"C:\repo"),
                              r"code\src\main.py")
-            self.assertEqual(self.worker.short_path(r"C:\Users\ME\Temp\worker.codex.123\out.md", r"D:\repo"),
+            self.assertEqual(reporting.short_path(r"C:\Users\ME\Temp\worker.codex.123\out.md", r"D:\repo"),
                              r"C:\Users\Me\Temp\worker.codex.123\out.md")
 
     @unittest.skipIf(os.name == "nt", "POSIX allows literal backslashes in filenames")
     def test_short_path_preserves_literal_posix_backslash(self):
-        self.assertEqual(self.worker.short_path(r"/repo/src/report\draft.txt", "/repo"), r"src/report\draft.txt")
+        self.assertEqual(reporting.short_path(r"/repo/src/report\draft.txt", "/repo"), r"src/report\draft.txt")
 
     def test_default_output_directory_and_private_prompt_use_system_temp(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(self.worker.tempfile, "tempdir", temp):
-            args = self.worker.build_parser().parse_args(["kimi"])
-            ctx = self.worker.Ctx(args, False, False)
+        with tempfile.TemporaryDirectory() as temp, patch.object(tempfile, "tempdir", temp):
+            args = run_worker.build_parser().parse_args(["kimi"])
+            ctx = reporting.Ctx(args, False, False)
             self.assertEqual(ctx.out_dir.parent, pathlib.Path(temp))
             self.assertTrue(ctx.out_dir.name.startswith("worker.kimi."))
             path = ctx.out_dir / ".prompt.md"
-            self.worker.write_private_text(path, "初稿\n")
+            reporting.write_private_text(path, "初稿\n")
             if os.name != "nt":
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            self.worker.write_private_text(path, "🚀 第二稿\n")
+            reporting.write_private_text(path, "🚀 第二稿\n")
             self.assertEqual(path.read_bytes(), "🚀 第二稿\n".encode("utf-8"))
             path.unlink()
 
     def test_windows_prompt_files_stay_out_of_shared_output_and_are_cleaned(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
             user_temp, shared_output = root / "user-temp", root / "shared-output"
             user_temp.mkdir()
-            for backend, run in (("devin", worker.run_devin), ("kimi", worker.run_kimi)):
-                create_prompt_dir = (worker._create_windows_prompt_dir if os.name == "nt" else pathlib.Path.mkdir)
-                with self.subTest(backend=backend), patch.object(worker, "WINDOWS", True), \
-                        patch.object(worker.tempfile, "tempdir", str(user_temp)), \
-                        patch.object(worker, "_create_windows_prompt_dir", side_effect=create_prompt_dir) as create, \
-                        patch.object(worker, "resolve_bin", return_value=f"{backend}.exe"), \
-                        patch.object(worker, "_devin_db_path", return_value=root / "unavailable.db"):
-                    args = worker.build_parser().parse_args([backend, "-d", str(shared_output)])
-                    ctx = worker.Ctx(args, False, False)
-                    ctx.prompt = "x" * (worker.KIMI_PROMPT_FILE_THRESHOLD + 1) if backend == "kimi" else "private prompt"
+            for backend, adapter, run in (("devin", devin, devin.run_devin), ("kimi", kimi, kimi.run_kimi)):
+                create_prompt_dir = (runtime._create_windows_prompt_dir if os.name == "nt" else pathlib.Path.mkdir)
+                with self.subTest(backend=backend), patch.object(adapter, "WINDOWS", True), \
+                        patch.object(tempfile, "tempdir", str(user_temp)), \
+                        patch.object(runtime, "WINDOWS", True), \
+                        patch.object(runtime, "_create_windows_prompt_dir", side_effect=create_prompt_dir) as create, \
+                        patch.object(adapter, "resolve_bin", return_value=f"{backend}.exe"), \
+                        patch.object(devin, "_devin_db_path", return_value=root / "unavailable.db"):
+                    args = run_worker.build_parser().parse_args([backend, "-d", str(shared_output)])
+                    ctx = reporting.Ctx(args, False, False)
+                    ctx.prompt = "x" * (kimi.KIMI_PROMPT_FILE_THRESHOLD + 1) if backend == "kimi" else "private prompt"
 
                     def fail_launch(ctx, cmd, **kwargs):
                         if backend == "devin":
@@ -3620,29 +3603,27 @@ class RunnerUnitTests(unittest.TestCase):
                         self.assertTrue(path.read_text(encoding="utf-8").startswith(ctx.prompt))
                         raise OSError("launch failed")
 
-                    with patch.object(worker, "execute", side_effect=fail_launch):
+                    with patch.object(adapter, "execute", side_effect=fail_launch):
                         with self.assertRaisesRegex(OSError, "launch failed"):
-                            run(ctx, worker.UI())
+                            run(ctx, reporting.UI())
                     self.assertEqual(list(user_temp.iterdir()), [])
 
     def test_windows_prompt_file_is_never_written_when_acl_setup_fails(self):
-        worker = self.worker
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "WINDOWS", True), \
-                patch.object(worker.tempfile, "tempdir", temp), \
-                patch.object(worker, "_create_windows_prompt_dir", side_effect=OSError("ACL unavailable")), \
-                patch.object(worker, "write_private_text") as write:
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "WINDOWS", True), \
+                patch.object(tempfile, "tempdir", temp), \
+                patch.object(runtime, "_create_windows_prompt_dir", side_effect=OSError("ACL unavailable")), \
+                patch.object(runtime, "write_private_text") as write:
             ctx = SimpleNamespace(out_dir=pathlib.Path(temp))
-            with self.assertRaisesRegex(OSError, "ACL unavailable"), worker.private_prompt(ctx, "secret", ".txt"):
+            with self.assertRaisesRegex(OSError, "ACL unavailable"), runtime.private_prompt(ctx, "secret", ".txt"):
                 self.fail("unprotected prompt file")
             write.assert_not_called()
             self.assertEqual(list(ctx.out_dir.iterdir()), [])
 
     @unittest.skipUnless(os.name == "nt", "Windows native prompt ACL")
     def test_windows_prompt_directory_grants_access_only_to_current_user(self):
-        worker = self.worker
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker.tempfile, "tempdir", temp):
+        with tempfile.TemporaryDirectory() as temp, patch.object(tempfile, "tempdir", temp):
             ctx = SimpleNamespace(out_dir=pathlib.Path(temp))
-            with worker.private_prompt(ctx, "secret", ".txt") as path:
+            with runtime.private_prompt(ctx, "secret", ".txt") as path:
                 subprocess.run([
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                     "$ErrorActionPreference = 'Stop'; "
@@ -3665,21 +3646,21 @@ class RunnerUnitTests(unittest.TestCase):
             with self.subTest(path=path), warnings.catch_warnings():
                 # The pure paths let this test cover both path flavors on any OS.
                 warnings.filterwarnings("ignore", r"pathlib\.PurePath\.as_uri\(\) is deprecated", DeprecationWarning)
-                self.assertEqual(self.worker.sqlite_readonly_uri(path), expected + "?mode=ro")
+                self.assertEqual(devin.sqlite_readonly_uri(path), expected + "?mode=ro")
 
     def test_sqlite_readonly_uri_opens_database_with_escaped_filename(self):
         with tempfile.TemporaryDirectory() as temp:
             path = pathlib.Path(temp) / "test #.db"
             with contextlib.closing(sqlite3.connect(str(path))) as conn:
                 conn.execute("CREATE TABLE sessions (id TEXT)")
-            uri = self.worker.sqlite_readonly_uri(path.resolve())
+            uri = devin.sqlite_readonly_uri(path.resolve())
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
                 self.assertEqual(conn.execute("SELECT id FROM sessions").fetchall(), [])
                 with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
                     conn.execute("INSERT INTO sessions VALUES ('new')")
 
     def test_windows_devin_db_discovery(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(self.worker, "WINDOWS", True):
+        with tempfile.TemporaryDirectory() as temp, patch.object(devin, "WINDOWS", True):
             local = pathlib.Path(temp) / "Local" / "devin" / "cli" / "sessions.db"
             roaming = pathlib.Path(temp) / "Roaming" / "devin" / "cli" / "sessions.db"
             for path in (local, roaming):
@@ -3688,17 +3669,16 @@ class RunnerUnitTests(unittest.TestCase):
                    "AGENT_WORKER_DEVIN_DB": "", "CLI_WORKER_DEVIN_DB": ""}
             with patch.dict(os.environ, env):
                 roaming.touch()
-                self.assertEqual(self.worker._devin_db_path(), roaming)
+                self.assertEqual(devin._devin_db_path(), roaming)
                 local.touch()
-                self.assertEqual(self.worker._devin_db_path(), local)
+                self.assertEqual(devin._devin_db_path(), local)
                 os.environ["AGENT_WORKER_DEVIN_DB"] = str(roaming)
-                self.assertEqual(self.worker._devin_db_path(), roaming)
+                self.assertEqual(devin._devin_db_path(), roaming)
 
     def test_windows_devin_discovers_first_database_after_launch(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             root = pathlib.Path(temp)
-            ctx = worker.Ctx(worker.build_parser().parse_args(["devin", "-C", temp, "-d", temp]), False, False)
+            ctx = reporting.Ctx(run_worker.build_parser().parse_args(["devin", "-C", temp, "-d", temp]), False, False)
             ctx.prompt = "go"
             db_path = root / "Local" / "devin" / "cli" / "sessions.db"
 
@@ -3728,12 +3708,12 @@ class RunnerUnitTests(unittest.TestCase):
                 "LOCALAPPDATA": str(root / "Local"), "APPDATA": "", "HOME": temp, "USERPROFILE": temp,
                 "AGENT_WORKER_DEVIN_DB": "", "CLI_WORKER_DEVIN_DB": "",
             }
-            with patch.dict(os.environ, env), patch.object(worker, "WINDOWS", True), \
-                    patch.object(worker, "DEVIN_POLL_INTERVAL", 0), \
-                    patch.object(worker, "private_prompt", return_value=contextlib.nullcontext(root / "prompt.txt")), \
-                    patch.object(worker, "resolve_bin", return_value="devin.exe"), \
-                    patch.object(worker, "execute", side_effect=launch), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(worker.run_devin(ctx, worker.UI())[:2], (0, 1))
+            with patch.dict(os.environ, env), patch.object(devin, "WINDOWS", True), \
+                    patch.object(devin, "DEVIN_POLL_INTERVAL", 0), \
+                    patch.object(devin, "private_prompt", return_value=contextlib.nullcontext(root / "prompt.txt")), \
+                    patch.object(devin, "resolve_bin", return_value="devin.exe"), \
+                    patch.object(devin, "execute", side_effect=launch), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(devin.run_devin(ctx, reporting.UI())[:2], (0, 1))
             self.assertEqual(ctx.sid_file.read_text(encoding="utf-8"), "first\n")
             self.assertIn("first.py", ctx.events_file.read_text(encoding="utf-8"))
             self.assertEqual(ctx.out_file.read_text(encoding="utf-8"), "updated final")
@@ -3741,9 +3721,9 @@ class RunnerUnitTests(unittest.TestCase):
     def test_threaded_pipe_preserves_split_utf8_and_unterminated_eof(self):
         read_fd, write_fd = os.pipe()
         lines = []
-        sink = self.worker.LineSink(lambda line: lines.append(line.decode("utf-8")))
+        sink = runtime.LineSink(lambda line: lines.append(line.decode("utf-8")))
         with os.fdopen(write_fd, "wb", buffering=0) as writer:
-            reader = self.worker._ThreadedPipe(os.fdopen(read_fd, "rb", buffering=0))
+            reader = runtime._ThreadedPipe(os.fdopen(read_fd, "rb", buffering=0))
             self.addCleanup(reader.close)
             self.assertFalse(reader.pump(sink, 0.02))
             for byte in "测🚀".encode("utf-8"):
@@ -3757,26 +3737,24 @@ class RunnerUnitTests(unittest.TestCase):
         self.assertEqual(lines, ["测🚀"])
 
     def test_finish_error_reaches_runner_and_restores_signal_handlers(self):
-        worker = self.worker
         previous = signal.getsignal(signal.SIGINT)
         with tempfile.TemporaryDirectory() as temp:
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
-            sink = worker.RawSink()
+            sink = runtime.RawSink()
             with patch.object(sink, "finish", side_effect=ValueError("damaged final event")):
                 with self.assertRaisesRegex(ValueError, "damaged final event"):
-                    worker.execute(ctx, [sys.executable, "-c", "pass"], sink=sink, timeout=5)
+                    runtime.execute(ctx, [sys.executable, "-c", "pass"], sink=sink, timeout=5)
             self.assertIs(signal.getsignal(signal.SIGINT), previous)
 
     def test_runner_exception_writes_failure_and_result(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             outdir = pathlib.Path(temp) / "run"
             argv = [str(SCRIPT), "codex", "-d", str(outdir), "inspect"]
             with patch.object(sys, "argv", argv), patch.dict(os.environ, {
                 "AGENT_WORKER_CONFIG": "", "AGENT_WORKER_ALLOWED": "*", "AGENT_WORKER_INCLUDE_USER_CONFIG": "",
-            }), patch.object(worker, "run_codex", side_effect=AttributeError("private error")), \
+            }), patch.object(run_worker, "run_codex", side_effect=AttributeError("private error")), \
                     contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(worker.main(), 2)
+                self.assertEqual(run_worker.main(), 2)
             self.assertIn("AttributeError", (outdir / "failure.md").read_text(encoding="utf-8"))
             self.assertEqual((outdir / "exit").read_text(encoding="utf-8"), "2\n")
             raw = (outdir / "result.json").read_text(encoding="utf-8")
@@ -3784,8 +3762,7 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertNotIn("private error", raw)
 
     def test_threaded_execute_drains_after_leader_exit_and_runs_callbacks(self):
-        worker = self.worker
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "_SelectorPipe", worker._ThreadedPipe):
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "_SelectorPipe", runtime._ThreadedPipe):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
             grandchild = "import time; time.sleep(12)"
             leader = (
@@ -3794,25 +3771,24 @@ class RunnerUnitTests(unittest.TestCase):
                 f"sys.stdout.buffer.write({'💬 完成'.encode('utf-8')!r}); sys.stdout.flush()"
             )
             ticks, beats = [], []
-            sink = worker.RawSink()
+            sink = runtime.RawSink()
             start = time.monotonic()
-            rc = worker.execute(
+            rc = runtime.execute(
                 ctx, [sys.executable, "-c", leader], sink=sink, timeout=5, select_timeout=0.05,
                 tick=lambda: ticks.append(time.monotonic()), heartbeat=lambda: beats.append(time.monotonic()),
             )
             self.assertEqual(rc, 0, ctx.stderr_file.read_text(encoding="utf-8"))
             self.assertEqual(bytes(sink.data).decode("utf-8"), "💬 完成")
-            self.assertGreaterEqual(beats[-1] - beats[0], worker.DRAIN_DEADLINE)
+            self.assertGreaterEqual(beats[-1] - beats[0], runtime.DRAIN_DEADLINE)
             self.assertLess(time.monotonic() - start, 5)
             self.assertEqual(len(ticks), len(beats) + 1)
 
     def test_doctor_version_deadline_releases_pipe_held_by_grandchild(self):
-        worker = self.worker
-        launch = worker._popen_worker
+        launch = runtime._popen_worker
         readers = []
-        output = worker.RawSink()
+        output = runtime.RawSink()
 
-        class ObservedReader(worker._ThreadedPipe):
+        class ObservedReader(runtime._ThreadedPipe):
             def __init__(self, pipe):
                 super().__init__(pipe)
                 readers.append(self)
@@ -3827,47 +3803,44 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertEqual(cmd, ["mock", "--version"])
             return launch([sys.executable, "-c", leader], **kwargs)
 
-        with patch.object(worker, "_popen_worker", side_effect=run_probe), \
-                patch.object(worker, "RawSink", return_value=output), \
-                patch.object(worker, "_ThreadedPipe", ObservedReader), \
-                patch.object(worker, "_SelectorPipe", ObservedReader):
+        with patch.object(runtime, "_popen_worker", side_effect=run_probe), \
+                patch.object(runtime, "RawSink", return_value=output), \
+                patch.object(runtime, "_ThreadedPipe", ObservedReader), \
+                patch.object(runtime, "_SelectorPipe", ObservedReader):
             start = time.monotonic()
-            self.assertEqual(worker.probe_version("mock", timeout=1), "版本探测超时")
+            self.assertEqual(runtime.probe_version("mock", timeout=1), "版本探测超时")
             self.assertLess(time.monotonic() - start, 4)
         self.assertEqual(output.data.decode("utf-8").strip(), "leader exited")
         self.assertEqual(len(readers), 1)
         self.assertFalse(readers[0].thread.is_alive())
 
     def test_execute_deadline_includes_draining_output_after_leader_exits(self):
-        worker = self.worker
         leader = (
             "import subprocess, sys; "
             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout); "
             "print('leader done', flush=True)"
         )
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "DRAIN_DEADLINE", 4):
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "DRAIN_DEADLINE", 4):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False, timed_out=False)
-            sink = worker.RawSink()
-            rc = worker.execute(ctx, [sys.executable, "-c", leader], sink=sink, timeout=1)
+            sink = runtime.RawSink()
+            rc = runtime.execute(ctx, [sys.executable, "-c", leader], sink=sink, timeout=1)
             self.assertEqual(rc, 124, ctx.stderr_file.read_text(encoding="utf-8"))
             self.assertTrue(ctx.timed_out)
             self.assertIn(b"leader done", sink.data)
 
     def test_threaded_execute_enforces_timeout_and_restores_handlers(self):
-        worker = self.worker
         old = signal.getsignal(signal.SIGINT)
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "_SelectorPipe", worker._ThreadedPipe):
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "_SelectorPipe", runtime._ThreadedPipe):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
-            rc = worker.execute(
+            rc = runtime.execute(
                 ctx, [sys.executable, "-c", "import time; time.sleep(12)"],
-                sink=worker.RawSink(), timeout=0.2, select_timeout=0.05,
+                sink=runtime.RawSink(), timeout=0.2, select_timeout=0.05,
             )
         self.assertEqual(rc, 124)
         self.assertIs(signal.getsignal(signal.SIGINT), old)
 
     @unittest.skipIf(os.name == "nt", "POSIX timeout SIGTERM grace")
     def test_timeout_sends_sigterm_before_sigkill(self):
-        worker = self.worker
         with tempfile.TemporaryDirectory() as temp:
             cleanup = pathlib.Path(temp) / "timeout-cleanup"
             code = (
@@ -3878,9 +3851,9 @@ class RunnerUnitTests(unittest.TestCase):
             )
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False, timed_out=False)
             start = time.monotonic()
-            rc = worker.execute(
+            rc = runtime.execute(
                 ctx, [sys.executable, "-c", code],
-                sink=worker.RawSink(), timeout=0.4, select_timeout=0.05,
+                sink=runtime.RawSink(), timeout=0.4, select_timeout=0.05,
             )
             self.assertEqual(rc, 124)
             self.assertTrue(ctx.timed_out)
@@ -3889,18 +3862,17 @@ class RunnerUnitTests(unittest.TestCase):
 
             ctx2 = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr2.log", canceled=False, timed_out=False)
             start = time.monotonic()
-            rc2 = worker.execute(
+            rc2 = runtime.execute(
                 ctx2, [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"],
-                sink=worker.RawSink(), timeout=0.3, select_timeout=0.05,
+                sink=runtime.RawSink(), timeout=0.3, select_timeout=0.05,
             )
             self.assertEqual(rc2, 124)
             self.assertTrue(ctx2.timed_out)
             self.assertLess(time.monotonic() - start, 4.0)
 
     def test_threaded_execute_handles_repeated_sigint(self):
-        worker = self.worker
         old = signal.getsignal(signal.SIGINT)
-        with tempfile.TemporaryDirectory() as temp, patch.object(worker, "_SelectorPipe", worker._ThreadedPipe):
+        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "_SelectorPipe", runtime._ThreadedPipe):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
 
             def cancel():
@@ -3908,9 +3880,9 @@ class RunnerUnitTests(unittest.TestCase):
                     signal.raise_signal(signal.SIGINT)
                     signal.raise_signal(signal.SIGINT)
 
-            rc = worker.execute(
+            rc = runtime.execute(
                 ctx, [sys.executable, "-c", "import time; time.sleep(12)"],
-                sink=worker.RawSink(), select_timeout=0.05, tick=cancel, timeout=3,
+                sink=runtime.RawSink(), select_timeout=0.05, tick=cancel, timeout=3,
             )
         self.assertEqual(rc, 128 + signal.SIGINT)
         self.assertTrue(ctx.canceled)
@@ -3918,15 +3890,14 @@ class RunnerUnitTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows native argument limit")
     def test_windows_kimi_native_prompt_threshold(self):
-        worker = self.worker
-        self.assertEqual(worker.KIMI_PROMPT_FILE_THRESHOLD, 4_000)
+        self.assertEqual(kimi.KIMI_PROMPT_FILE_THRESHOLD, 4_000)
         with tempfile.TemporaryDirectory() as temp:
             private_temp = pathlib.Path(temp) / "private"
             private_temp.mkdir()
             for prompt, uses_file in (("short prompt", False), ("长" * 1600, True)):
                 with self.subTest(uses_file=uses_file):
-                    args = worker.build_parser().parse_args(["kimi", "-d", temp])
-                    ctx = worker.Ctx(args, False, False)
+                    args = run_worker.build_parser().parse_args(["kimi", "-d", temp])
+                    ctx = reporting.Ctx(args, False, False)
                     ctx.prompt = prompt
 
                     def execute(ctx, cmd, **kwargs):
@@ -3942,15 +3913,15 @@ class RunnerUnitTests(unittest.TestCase):
                         kwargs["sink"].feed(b'{"role":"assistant","content":"done"}\n')
                         return 0
 
-                    with patch.object(worker.tempfile, "tempdir", str(private_temp)), \
-                            patch.object(worker, "resolve_bin", return_value="kimi.exe"), \
-                            patch.object(worker, "execute", side_effect=execute):
-                        self.assertEqual(worker.run_kimi(ctx, worker.UI())[0], 0)
+                    with patch.object(tempfile, "tempdir", str(private_temp)), \
+                            patch.object(kimi, "resolve_bin", return_value="kimi.exe"), \
+                            patch.object(kimi, "execute", side_effect=execute):
+                        self.assertEqual(kimi.run_kimi(ctx, reporting.UI())[0], 0)
                     self.assertEqual(list(private_temp.iterdir()), [])
 
     def test_line_sink_buffers_utf8_split_byte_by_byte(self):
         lines = []
-        sink = self.worker.LineSink(lambda line: lines.append(line.decode("utf-8")))
+        sink = runtime.LineSink(lambda line: lines.append(line.decode("utf-8")))
         for byte in "测".encode("utf-8"):
             sink.feed(bytes([byte]))
             self.assertEqual(lines, [])
@@ -3971,21 +3942,21 @@ class RunnerUnitTests(unittest.TestCase):
             (100 * 3600, "99h+ "),
         ):
             with self.subTest(seconds=seconds), patch.object(
-                self.worker.time, "monotonic", return_value=100 + seconds
+                time, "monotonic", return_value=100 + seconds
             ):
-                timestamp = self.worker.fmt_elapsed(100)
+                timestamp = reporting.fmt_elapsed(100)
                 self.assertEqual(timestamp, expected)
                 self.assertEqual(len(timestamp.encode("ascii")), 5)
-                self.assertEqual(self.worker.format_timeline_block("💬", "消息", timestamp).index("│"), 6)
+                self.assertEqual(reporting.format_timeline_block("💬", "消息", timestamp).index("│"), 6)
 
     def test_block_cleans_wraps_and_truncates_text(self):
         full_line = "测" * 29
         self.assertEqual(
-            self.worker.format_timeline_block("✏️", f"**{full_line}**`代码`…", "00:02"),
+            reporting.format_timeline_block("✏️", f"**{full_line}**`代码`…", "00:02"),
             f"00:02 │ ✏️ {full_line}\n      │    代码...",
         )
         self.assertEqual(
-            self.worker.format_timeline_block("💬", full_line * 5, "00:19").splitlines(),
+            reporting.format_timeline_block("💬", full_line * 5, "00:19").splitlines(),
             [
                 f"00:19 │ 💬 {full_line}",
                 f"      │    {full_line}",
@@ -3995,7 +3966,7 @@ class RunnerUnitTests(unittest.TestCase):
         )
 
     def test_timeline_sub_wraps_and_caps_on_the_rail(self):
-        ui = self.worker.UI()
+        ui = reporting.UI()
         output = io.StringIO()
         line = "测" * 29
         with contextlib.redirect_stdout(output):
@@ -4009,7 +3980,7 @@ class RunnerUnitTests(unittest.TestCase):
         ])
 
     def test_groups_connect_and_consecutive_subs_are_deduplicated(self):
-        ui = self.worker.UI()
+        ui = reporting.UI()
         output = io.StringIO()
         with contextlib.redirect_stdout(output), patch.object(
             ui, "elapsed", side_effect=["00:02", "00:19", "00:29", "00:30"]
@@ -4035,23 +4006,23 @@ class RunnerUnitTests(unittest.TestCase):
         ])
 
     def test_thought_summary_auto_throttling_and_modes(self):
-        with patch.object(self.worker.time, "monotonic", return_value=100.0):
-            ui_auto = self.worker.UI("auto")
+        with patch.object(time, "monotonic", return_value=100.0):
+            ui_auto = reporting.UI("auto")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             # Suppressed during initial <12s window
-            with patch.object(self.worker.time, "monotonic", return_value=105.0):
+            with patch.object(time, "monotonic", return_value=105.0):
                 ui_auto.thought("**Initial quick check**\nDetails ignored")
             # Emitted once >=12s of silence has elapsed
-            with patch.object(self.worker.time, "monotonic", return_value=113.0), patch.object(
+            with patch.object(time, "monotonic", return_value=113.0), patch.object(
                 ui_auto, "elapsed", return_value="00:13"
             ):
                 ui_auto.thought("**Inspecting signal teardown window**\nSecond line")
             # Duplicate or <12s follow-up suppressed
-            with patch.object(self.worker.time, "monotonic", return_value=118.0):
+            with patch.object(time, "monotonic", return_value=118.0):
                 ui_auto.thought("**Another rapid thought**")
             # Human note resets narrative clock
-            with patch.object(self.worker.time, "monotonic", return_value=120.0), patch.object(
+            with patch.object(time, "monotonic", return_value=120.0), patch.object(
                 ui_auto, "elapsed", return_value="00:20"
             ):
                 ui_auto.note("已定位问题。")
@@ -4065,7 +4036,7 @@ class RunnerUnitTests(unittest.TestCase):
         )
 
         # --thinking on prints immediately and truncates to a single line
-        ui_on = self.worker.UI("on")
+        ui_on = reporting.UI("on")
         out_on = io.StringIO()
         with contextlib.redirect_stdout(out_on), patch.object(ui_on, "elapsed", return_value="00:01"):
             ui_on.thought("# " + ("长" * 40))
@@ -4075,7 +4046,7 @@ class RunnerUnitTests(unittest.TestCase):
         self.assertTrue(lines_on[0].endswith("..."))
 
         # --thinking off suppresses completely
-        ui_off = self.worker.UI("off")
+        ui_off = reporting.UI("off")
         out_off = io.StringIO()
         with contextlib.redirect_stdout(out_off):
             ui_off.thought("**Hidden**")
@@ -4083,7 +4054,6 @@ class RunnerUnitTests(unittest.TestCase):
 
 
     def test_minimax_windows_batch_uses_append_system_prompt_file(self):
-        worker = self.worker
         captured = {}
         with tempfile.TemporaryDirectory() as temp:
             base = pathlib.Path(temp)
@@ -4093,9 +4063,9 @@ class RunnerUnitTests(unittest.TestCase):
             out_dir.mkdir()
             prompt_dir = base / "win-prompt-tmp"
             prompt_dir.mkdir()
-            args = worker.build_parser().parse_intermixed_args(["minimax", "-C", str(repo), "-d", str(out_dir), "fix bug"])
+            args = run_worker.build_parser().parse_intermixed_args(["minimax", "-C", str(repo), "-d", str(out_dir), "fix bug"])
             args.include_user_config = True
-            ctx = worker.Ctx(args, is_review=False, fixed_review_target=False)
+            ctx = reporting.Ctx(args, is_review=False, fixed_review_target=False)
             ctx.prompt = "fix bug"
             ctx.uses_cjk = False
 
@@ -4109,12 +4079,13 @@ class RunnerUnitTests(unittest.TestCase):
                 kwargs["sink"].feed(b'{"type":"exec.completed","result":{"status":"succeeded","output":"done"}}\n')
                 return 0
 
-            with patch.object(worker, "WINDOWS", True), \
-                    patch.object(worker, "resolve_bin", return_value=r"C:\npm\mcode.cmd"), \
-                    patch.object(worker, "_create_windows_prompt_dir", side_effect=lambda d: d.mkdir(parents=True, exist_ok=True)), \
-                    patch.object(worker.tempfile, "gettempdir", return_value=str(prompt_dir)), \
-                    patch.object(worker, "execute", side_effect=fake_execute):
-                rc, _, _ = worker.run_minimax(ctx, worker.UI("off"))
+            with patch.object(minimax, "WINDOWS", True), \
+                    patch.object(minimax, "resolve_bin", return_value=r"C:\npm\mcode.cmd"), \
+                    patch.object(runtime, "WINDOWS", True), \
+                    patch.object(runtime, "_create_windows_prompt_dir", side_effect=lambda d: d.mkdir(parents=True, exist_ok=True)), \
+                    patch.object(tempfile, "gettempdir", return_value=str(prompt_dir)), \
+                    patch.object(minimax, "execute", side_effect=fake_execute):
+                rc, _, _ = minimax.run_minimax(ctx, reporting.UI("off"))
             self.assertEqual(rc, 0)
             self.assertIn("--append-system-prompt-file", captured["cmd"])
             self.assertNotIn("--append-system-prompt", captured["cmd"])
