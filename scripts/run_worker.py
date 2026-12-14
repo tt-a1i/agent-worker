@@ -23,7 +23,7 @@ from scripts.backends.minimax import run_minimax
 from scripts.backends.opencode import run_opencode
 from scripts.backends.pi import run_pi
 from scripts.config import (
-    BACKENDS, BACKEND_SPECS, OPENCODE_EFFORTS, PI_EFFORTS, WINDOWS,
+    BACKENDS, BACKEND_SPECS, CODEBUDDY_EFFORTS, OPENCODE_EFFORTS, PI_EFFORTS, WINDOWS,
     _BackendNotFound, _missing_bin_message, allowed_backends, detect_codex_provider, load_local_config,
     resolve_bin, resolve_user_config,
 )
@@ -78,10 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
                              help="Keep global user config and MCPs")
     user_config.add_argument("--ignore-user-config", dest="include_user_config", action="store_false",
                              help="Force isolated mode and skip Codex provider detection")
+    ephemeral = ", ".join(name for name, spec in BACKEND_SPECS.items() if spec.supports_ephemeral)
     ap.add_argument("--ephemeral", "--no-session-persistence", dest="ephemeral", action="store_true",
-                    help="No reusable session (codex/claude/qoder/pi/opencode only; never with --resume/--fork)")
+                    help=f"No reusable session ({ephemeral} only; never with --resume/--fork)")
     ap.add_argument("--thinking", choices=("auto", "on", "off"), default="auto",
-                    help="Single-line [thought] preview (codex/claude/qoder/devin/minimax/pi/opencode): "
+                    help="Single-line [thought] preview (codex, claude, qoder, codebuddy, devin, minimax, pi, opencode): "
                          "auto (after 12s without a note or thought), on, or off")
     ap.add_argument("--heartbeat", type=int, default=40,
                     help="Base heartbeat interval in seconds (default 40, backs off to 3x during silence, 0 disables)")
@@ -107,7 +108,8 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
         nested_keys = nested_host_env_keys(backend)
         if nested_keys:
             print(f"  嵌套宿主变量: 已检测到 {', '.join(nested_keys)}（启动时将自动清理）")
-        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax", "pi", "opencode") else None
+        uses_cwd = backend in ("claude", "codebuddy", "kimi", "devin", "minimax", "pi", "opencode")
+        cwd = os.path.abspath(args.repo) if uses_cwd else None
         try:
             path = resolve_bin(backend, cwd=cwd)
         except _BackendNotFound:
@@ -136,6 +138,8 @@ def main() -> int:
         ap.error(f"{args.backend} backend does not support --ignore-user-config")
     if args.effort is not None and spec and not spec.supports_effort:
         ap.error(f"{args.backend} backend does not support -e/--effort")
+    if args.backend == "codebuddy" and args.effort is not None and args.effort not in CODEBUDDY_EFFORTS:
+        ap.error(f"codebuddy backend --effort must be one of: {', '.join(CODEBUDDY_EFFORTS)}")
     if args.skip_git_repo_check and args.backend != "codex":
         ap.error("--skip-git-repo-check is only supported by the codex backend")
     for flag, value in (("--base", args.base), ("--commit", args.commit)):
@@ -260,7 +264,7 @@ def main() -> int:
     try:
         if ctx.backend == "codex":
             rc, steps, cost = run_codex(ctx, ui)
-        elif ctx.backend in ("claude", "qoder"):
+        elif ctx.backend in ("claude", "qoder", "codebuddy"):
             rc, steps, cost = run_claude_like(ctx, ui)
         elif ctx.backend == "kimi":
             rc, steps, cost = run_kimi(ctx, ui)

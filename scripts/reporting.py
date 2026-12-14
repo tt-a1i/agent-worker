@@ -41,7 +41,7 @@ ANSI_RE = re.compile(r"(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c|\x1b?\
 PROGRESS_LIMIT = 240
 WINDOWS_ABSOLUTE_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit", "StrReplaceFile", "WriteFile")
-BASH_TOOLS = ("Bash", "Shell")
+BASH_TOOLS = ("Bash", "Shell", "PowerShell")
 TASK_TOOLS = ("Task", "Agent", "Subagent")
 
 LAST_OUTPUT_LIMIT = 2048

@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `kimi` / `devin` / `minimax` / `pi` / `opencode` 作为受控后台 Worker 与交叉审查员。**
+**让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `codebuddy` / `kimi` / `devin` / `minimax` / `pi` / `opencode` 作为受控后台 Worker 与交叉审查员。**
 
 *统一 CLI 入口 · 实时可读进度流 · 原始日志隔离、宿主上下文精简 · 进程组级干净回收 · 零第三方依赖*
 
@@ -50,11 +50,11 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 
 ## 特性
 
-- **统一入口**：`scripts/run_worker.py <backend> ...`，八个后端共享同一套参数与输出约定。
+- **统一入口**：`scripts/run_worker.py <backend> ...`，九个后端共享同一套参数与输出约定。
 - **实时进度**：用 `[note]`、`[thought]`、`[edit]`、`[test]`、`[agent]` 和 `[hb]` 标记说明、推理预览、文件改动、测试、子代理和心跳。
 - **原始日志隔离、宿主上下文精简**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
 - **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin / MiniMax 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
-- **隔离运行（部分后端）**。`codex`、`claude` 和 `qoder` 默认跳过用户全局配置并保留登录态。Codex 检测到自定义 provider 或中转地址时会自动保留用户配置。
+- **隔离运行（部分后端）**。`codex`、`claude`、`qoder` 和 `codebuddy` 默认跳过用户全局配置并保留登录态。Codex 检测到自定义 provider 或中转地址时会自动保留用户配置。
 - **进程树清理**：macOS 和 Linux 使用 POSIX 进程组，Windows 必须成功将进程加入 Job Object 才会启动。取消后最多等待 5 秒，收到第二次信号时会立即强制退出。
 - **UTF-8 流式输出**：保留跨读取分块的多字节字符和文件末尾没有换行的内容，Windows 终端输出也使用 UTF-8。
 - **仅标准库**：零第三方依赖。
@@ -67,6 +67,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
   - `codex`（Codex CLI）
   - `claude`（Claude Code）
   - `qodercli`（Qoder）
+  - `codebuddy`（腾讯 CodeBuddy Code / WorkBuddy CLI，npm 包 `@tencent-ai/codebuddy-code`，已验证 v2.191.1）。可用 `AGENT_WORKER_CODEBUDDY_BIN` 指定路径。
   - `kimi`（Kimi Code）
   - `devin`（Devin 桌面版内置 CLI）
   - `mcode`（MiniMax Code CLI）
@@ -101,6 +102,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | `codex` | 省略 `-m` 时使用本机 Codex 默认模型（当前旗舰为 `gpt-6.3-astra`，`-e medium`） | `-e high`（需要 500K 大上下文、更省额度或 `ultrafast` 时可显式 `-m gpt-6.2-sol`；`-e ultra`/`-e persistent` 仅在明确要求时启用） |
 | `claude` | `opus`（`-e medium`） | `opus`（`-e high`） |
 | `qoder` | `Step-5`（`-e medium`） | `Step-5`（`-e high`，重型/高风险任务可显式 `-m MiniMax-M4`） |
+| `codebuddy` | CLI 默认模型（`-e medium`） | CLI 默认模型（`-e high`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
 | `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`；`xhigh` 耗时长，并发启动时若符合下文的 SQLite 锁条件，运行器会自动重试一次） |
@@ -116,11 +118,14 @@ Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultraf
 | `codex` | ✅ | ✅ | ✅ `--ignore-user-config` | ✅ `--base`/`--commit`/`--uncommitted` |
 | `claude` | ✅（不可与 `--resume`/`--fork` 组合） | ✅ | ✅ 仅项目配置（默认关闭 MCP） | ❌ |
 | `qoder` | ✅（同上） | ✅ | ✅ 仅项目配置（默认关闭 MCP） | ❌ |
+| `codebuddy` | ✅ `--no-session-persistence` | ✅ | ✅ 项目和本地配置（默认关闭 MCP） | ❌ |
 | `kimi` | ❌ | ✅ 自动解析新会话 ID | ❌ 沿用用户配置 | ❌ |
 | `devin` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
 | `minimax` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
 | `pi` | ✅ `--no-session` | ✅ 自动解析新会话 ID | ❌ 沿用用户配置 | ❌ |
 | `opencode` | ✅ `--archived`（保留归档） | ✅ 记录新的 `sessionID` | ❌ 沿用用户配置 | ❌ |
+
+CodeBuddy 的 `-e` 支持 `minimal`、`low`、`medium`、`high`、`xhigh` 和 `max`，可单独使用或配合 `-m`。运行器在 `-C` 指定的目录中启动 `codebuddy -p`，通过标准输入传递 UTF-8 任务文本。CodeBuddy 自身的 `-w` 用于创建工作树。若 CLI 返回积分，`credits` 显示会话累计值，续跑时包含之前的轮次。
 
 Pi 的 `-e` 映射到 Pi CLI 的 `--thinking`，支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。运行器的 `--thinking <auto|on|off>` 控制进度中的推理预览。Pi 的 `--resume` 和 `--fork` 接受会话 ID 或 JSONL 路径。按路径续跑时，文件必须有有效的会话头，且其中的工作目录必须与 `-C` 一致。跨目录时用 `--fork` 创建分支会话。省略 `--review` 续跑或分叉时，运行器会恢复 Pi 的读、写、编辑和 shell 工具。
 
@@ -128,7 +133,7 @@ OpenCode 将 `-m provider/model -e <effort>` 合并为 `--model provider/model#<
 
 `--ephemeral` 与 `--resume`/`--fork` 互斥，且不会写入 `sid`。OpenCode 将会话归档并从默认列表隐藏，归档仍保存在 OpenCode 中。`kimi`/`devin`/`minimax` 会在启动前拒绝此选项。Devin 从 `sessions.db` 读取事件，优先保存已确认会话主链中本轮的最终答复。数据库不可用、本轮归属不清或缺少最终文本时，改用清理过 ANSI 控制序列的 stdout，并记录原因。
 
-Claude 和 Qoder 通过 `--setting-sources project,local --strict-mcp-config` 保留项目和本地设置，禁用未配置的 MCP 服务器。
+Claude、Qoder 和 CodeBuddy 通过 `--setting-sources project,local --strict-mcp-config` 保留项目和本地设置，禁用未配置的 MCP 服务器。
 
 ## 常用命令
 
@@ -152,11 +157,13 @@ EOF
 | --- | --- | --- |
 | `sandbox` | Codex | 自定义和原生 diff 评审都使用 `--sandbox read-only -c approval_policy=never` |
 | `tools` | Pi | 只开放 `read`、`grep`、`find` 和 `ls`，禁用扩展和 MCP。需要使用无需扩展即可运行的模型 |
-| `prompt` | Claude、Qoder、Kimi、Devin、MiniMax、OpenCode | 依赖提示词或代理配置，仍可能写入文件 |
+| `prompt` | Claude、Qoder、CodeBuddy、Kimi、Devin、MiniMax、OpenCode | 依赖提示词或代理配置，仍可能写入文件 |
 
 需要强制限制时，加上 `--strict-read-only`。必须同时指定 `--review` 或 Codex 原生目标（`--base`、`--commit`、`--uncommitted`）。严格模式仅允许 Codex 和 Pi，要求输出目录和报告都在工作区外，并拒绝指向仓库内的链接及已有多重硬链接的输出文件。需要文件系统级只读时选 Codex。原生目标不接受提示词，`--base` 和 `--commit` 不能传空值或纯空白。
 
 Pi 评审跳过启动时的包安装。有待迁移的 `.pi/commands`、会在仓库内创建设置锁的 `.pi/settings.json`，或仓库内的 Pi 配置目录时，运行器会在启动 Pi 前报错。若会话目录位于仓库内，可用 `--ephemeral` 做一次性评审，或把会话目录配置到仓库外，以便后续续跑。
+
+运行器在评审时也会向 CodeBuddy 传入 `--dangerously-skip-permissions`，高风险操作仍可能要求确认。只读限制仅靠提示词，运行器会拒绝 `--strict-read-only`。
 
 OpenCode 评审使用 `--agent plan`，同时在提示词中禁止写入计划文件以及通过 shell 或其他工具修改文件。评审仍沿用用户配置，并使用 `--auto` 自动批准未被明确拒绝的权限；这些提示不能保证只读。需要在文件系统层面强制只读时，请使用操作系统沙箱。
 
@@ -203,7 +210,7 @@ EOF
 | `sid` | 已确认的会话 ID，用于 `--resume`/`--fork`。Pi 只在找到磁盘会话文件后写入，按路径续跑时保存规范绝对路径。 |
 | `exit` | 最终退出码 |
 
-八个后端都必须正常结束、没有未恢复的结构化错误，且已保存本轮非空最终报告，才会返回 `0`。只有进度、工具调用或推理内容时不能作为最终报告。续跑时请以本轮经确认的 `sid` 文件为准，传入或预生成的 ID 本身不能证明会话存在。
+九个后端都必须正常结束、没有未恢复的结构化错误，且已保存本轮非空最终报告，才会返回 `0`。只有进度、工具调用或推理内容时不能作为最终报告。续跑时请以本轮经确认的 `sid` 文件为准，传入或预生成的 ID 本身不能证明会话存在。
 
 运行器在收尾时写入 `result.json`。参数校验失败或 `--doctor` 不生成运行记录。文件包含 `backend`、`mode`（`exec`、`review`、`resume`、`fork`）、`effort`、`review_protection`（非评审时为 `null`）、`status`（`success`、`failed`、`timeout`、`canceled`）、`exit_code`、`failure_kind`、`steps`、`elapsed_seconds`、`work_started`、`session_confirmed`、`report_complete` 和 `report_source`。例如 Devin 的来源为 `sqlite` 或 `stdout`，缺少最终答复时可通过 `failure_kind=missing_report` 识别。判断超时请看 `status`，后端自身也可能返回 `124`。
 
@@ -217,11 +224,11 @@ MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误�
 
 ## 环境变量与本地配置
 
-显式指定 `--ignore-user-config` 仅适用于 Codex、Claude 和 Qoder。`--skip-git-repo-check` 仅适用于 Codex。Kimi 和 Devin 不支持 `-e`。这些不支持的组合会在启动前报错。
+显式指定 `--ignore-user-config` 仅适用于 Codex、Claude、Qoder 和 CodeBuddy。`--skip-git-repo-check` 仅适用于 Codex。Kimi 和 Devin 不支持 `-e`。这些不支持的组合会在启动前报错。
 
 运行 `python3 scripts/run_worker.py --doctor` 检查本机配置、CLI 路径与版本，以及 Codex provider 检测结果。加上后端名（如 `--doctor codex`）可单独检查。自检还会列出当前检测到的嵌套宿主变量名，无需提示词或模型调用。
 
-版本探测和任务启动使用相同的环境规则。运行器为 Qoder 子进程移除 `QODER_AGENT_SDK_ENTRYPOINT`，为 Claude 子进程移除 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT` 和 `CLAUDE_CODE_SESSION_ID`。这些规则也适用于 `--include-user-config`，认证变量仍会传给子进程。
+版本探测和任务启动使用相同的环境规则。运行器为 Qoder 子进程移除 `QODER_AGENT_SDK_ENTRYPOINT`，为 Claude 子进程移除 `CLAUDECODE`、`CLAUDE_CODE_ENTRYPOINT` 和 `CLAUDE_CODE_SESSION_ID`。对 CodeBuddy，运行器会清除父进程的会话、项目、请求、工具和模型标记，包括 `CODEBUDDY`、`CODEBUDDY_SESSION_ID` 及其别名 `CLAUDE_SESSION_ID`。这些规则也适用于 `--include-user-config`，认证变量仍会传给子进程。
 
 | 变量 / 配置 | 作用 |
 | --- | --- |
@@ -259,7 +266,7 @@ agent-worker/
 │   ├── config.py            # 后端能力、可执行文件与配置检测
 │   ├── runtime.py           # 子进程、信号与管道
 │   ├── reporting.py         # 进度、运行记录与报告验收
-│   └── backends/            # 七个适配模块，Claude 与 Qoder 共用一个
+│   └── backends/            # 七个适配模块，Claude、Qoder 和 CodeBuddy 共用一个
 ├── tests/
 │   └── test_run_worker.py   # 端到端单元测试
 ├── README.md

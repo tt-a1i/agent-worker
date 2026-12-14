@@ -7,6 +7,7 @@ Run `python3 "<skill-dir>/scripts/run_worker.py" --doctor [backend]` to check lo
 | Codex | codex | yes | yes | yes | sandbox |
 | Claude | claude | yes | yes | yes | prompt |
 | Qoder | qodercli | yes | yes | yes | prompt |
+| CodeBuddy | codebuddy | yes | yes | yes | prompt |
 | Kimi | kimi | yes | yes | no | prompt |
 | Devin | devin | yes | no | no | prompt |
 | MiniMax | mcode | yes | no | no | prompt |
@@ -24,6 +25,16 @@ Only Codex supports `--skip-git-repo-check` outside Git. Custom and native revie
 ## Claude and Qoder
 
 Claude defaults to `opus` (e.g. `claude-opus-5-5`; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `Step-5` and also accepts `-m MiniMax-M4` for heavy tasks. Both default to medium effort and high for review.
+
+## CodeBuddy
+
+Use `codebuddy` for Tencent's CodeBuddy Code / WorkBuddy CLI (npm `@tencent-ai/codebuddy-code`, verified with v2.191.1). Set `AGENT_WORKER_CODEBUDDY_BIN` to override the executable. Omit `-m` for the CLI's default model. Effort defaults to `medium` and rises to `high` for reviews. Use `-e` with `minimal`, `low`, `medium`, `high`, `xhigh` or `max`.
+
+The runner starts `codebuddy -p --verbose --output-format stream-json` in the directory selected by `-C`. CodeBuddy's own `-w` creates a worktree. Even with a Windows npm shim, long or multiline tasks travel over UTF-8 stdin. Only short, single-line worker instructions use `--append-system-prompt`. Isolation uses `--strict-mcp-config --setting-sources project,local`.
+
+Reviews rely on the prompt alone. The runner passes `--dangerously-skip-permissions` in all modes, and CodeBuddy may still ask about high-risk actions. Use Codex or Pi for `--strict-read-only`.
+
+Resume uses `-r`, fork adds `--fork-session`, and ephemeral mode uses `--no-session-persistence`. The runner saves only an event-confirmed session ID and excludes the fork parent. Reported credits cover the entire session. An interrupted result with `terminal_reason` fails even when CodeBuddy labels it a success.
 
 ## Kimi and Devin
 
@@ -54,6 +65,6 @@ Review uses `--agent plan --auto`. The prompt cannot enforce read-only access. R
 ## Recovery and configuration
 
 - Check `~/.config/agent-worker/config.json` for allowed backends. Override executable lookup with `AGENT_WORKER_<BACKEND>_BIN`.
-- Codex, Claude and Qoder support `--ignore-user-config` and `--include-user-config`. Codex automatically keeps custom provider settings unless explicitly overridden. Other backends retain local configuration.
+- Codex, Claude, Qoder and CodeBuddy support `--ignore-user-config` and `--include-user-config`. Codex automatically keeps custom provider settings unless explicitly overridden. Other backends retain local configuration.
 - For an isolated auth, connection or provider failure, retry with `--include-user-config` only after a sandboxed review or when no work started and no session was confirmed. Otherwise inspect the checkout and logs first, including unfinished tool calls. Preserve review flags. Never automatically replay canceled or timed-out work.
 - On Windows use `py -3 "<skill-dir>\scripts\run_worker.py"`. Batch shims require single-line arguments within the cmd.exe length limit. Prefer a native executable when needed. The runner uses private temporary files for Kimi prompts on batch shims or above its length threshold, Devin prompts and MiniMax batch system instructions. MiniMax task input still uses stdin.

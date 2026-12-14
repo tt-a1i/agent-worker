@@ -1,4 +1,4 @@
-"""Claude and Qoder CLI adapters."""
+"""Claude, Qoder and CodeBuddy CLI adapters."""
 from __future__ import annotations
 
 import time
@@ -12,24 +12,48 @@ from scripts.reporting import (
 from scripts.runtime import execute, jsonl_sink
 
 
+def _codebuddy_result(ev: dict) -> dict:
+    """Map CodeBuddy's terminal fields without changing the raw event log."""
+    result = ev.copy()
+    # Even an interrupted turn can have subtype=success and nonempty text.
+    if ev.get("terminal_reason"):
+        result.update(is_error=True, subtype=ev["terminal_reason"])
+    # The readable error can omit the HTTP status needed for auth diagnostics.
+    for info in ev.get("errors_info") or []:
+        if isinstance(info, dict) and isinstance(info.get("status"), int):
+            result["errors"] = f"{ev.get('errors', '')}\nHTTP {info['status']}"
+            break
+    # v2.191.1 reports a session-wide total and uses zero as a placeholder
+    # both for USD and for unavailable credits.
+    cost = (ev.get("_meta") or {}).get("codebuddy.ai/sessionCost") or {}
+    total = cost.get("total") or {}
+    if total.get("hasCredits"):
+        result["total_credits"] = total.get("credits")
+    return result
+
+
 def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     a = ctx.a
     backend = ctx.backend
-    cwd = ctx.repo if backend == "claude" else None
+    # Only Qoder takes a working directory via -w. CodeBuddy uses it for worktrees.
+    cwd = None if backend == "qoder" else ctx.repo
     bin_path = resolve_bin(backend, cwd=cwd)
     instructions = worker_instructions(ctx)
-    if backend == "claude":
-        cmd = [
-            bin_path, "-p", "--verbose", "--output-format", "stream-json",
-            "--dangerously-skip-permissions", "--model", ctx.model,
-            "--effort", ctx.effort, "--append-system-prompt", instructions,
-        ]
-    else:
+    if backend == "qoder":
         cmd = [
             bin_path, "-p", "-w", ctx.repo, "--dangerously-skip-permissions",
             "--output-format", "stream-json", "-m", ctx.model,
-            "--reasoning-effort", ctx.effort, "--append-system-prompt", instructions,
+            "--reasoning-effort", ctx.effort,
         ]
+    else:
+        cmd = [
+            bin_path, "-p", "--verbose", "--output-format", "stream-json",
+            "--dangerously-skip-permissions",
+        ]
+        if ctx.model:
+            cmd.extend(["--model", ctx.model])
+        cmd.extend(["--effort", ctx.effort])
+    cmd.extend(["--append-system-prompt", instructions])
     if not ctx.include_user_config:
         cmd.extend(["--strict-mcp-config", "--setting-sources", "project,local"])
 
@@ -61,7 +85,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     def handle_event(ev: dict) -> None:
         etype = ev.get("type", "")
         ev_sid = ev.get("session_id")
-        if ev_sid and ev_sid != a.fork and ev_sid != st["sid"]:
+        if ev_sid and not ev.get("parent_tool_use_id") and ev_sid != a.fork and ev_sid != st["sid"]:
             st["sid"] = ev_sid
             ctx.record_session(ev_sid)
 
@@ -130,7 +154,7 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                 tname = block.get("name", "")
                 tinp = block.get("input") or {}
                 if tname in EDIT_TOOLS:
-                    fp = tinp.get("file_path") or tinp.get("path") or ""
+                    fp = tinp.get("file_path") or tinp.get("notebook_path") or tinp.get("path") or ""
                     if fp:
                         rp = short_path(fp, ctx.repo)
                         if rp != st["last_files_sig"]:
@@ -154,6 +178,8 @@ def run_claude_like(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
                     ctx.active_tests.pop(block.get("tool_use_id"), None)
                     ctx.record_progress()
         elif etype == "result":
+            if backend == "codebuddy":
+                ev = _codebuddy_result(ev)
             ctx.active_tests.clear()
             st["buffered_texts"].clear()
             st["final_result_text"] = ""

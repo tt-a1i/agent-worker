@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, `minimax`, `pi`, and `opencode` CLIs as disciplined background workers and cross-model reviewers.**
+**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `codebuddy`, `kimi`, `devin`, `minimax`, `pi`, and `opencode` CLIs as disciplined background workers and cross-model reviewers.**
 
 *One unified runner · Glanceable live progress · Isolated raw logs and concise host context · Clean process-group teardown · Zero dependencies*
 
@@ -50,11 +50,11 @@ Each event uses one line with an ASCII tag. Notes follow the prompt language. Th
 
 ## Features
 
-- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all eight backends.
+- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all nine backends.
 - **Live progress**: Track notes, reasoning previews, edits, tests, subagents and heartbeats via `[note]`, `[thought]`, `[edit]`, `[test]`, `[agent]` and `[hb]`.
 - **Isolated raw logs and concise host context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin and MiniMax do not support fork; Kimi resolves the forked session ID automatically).
-- **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
+- **Isolated runtime (partial)**. Codex, Claude, Qoder, and CodeBuddy skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
 - **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
 - **UTF-8 streaming** preserves multibyte characters across pipe reads and flushes an unterminated final line. Terminal output uses UTF-8 on Windows.
 - **Standard library only**.
@@ -67,6 +67,7 @@ Each event uses one line with an ASCII tag. Notes follow the prompt language. Th
   - `codex` (Codex CLI)
   - `claude` (Claude Code)
   - `qodercli` (Qoder)
+  - `codebuddy` (Tencent's CodeBuddy Code / WorkBuddy CLI, npm `@tencent-ai/codebuddy-code`, verified with v2.191.1). Set `AGENT_WORKER_CODEBUDDY_BIN` to override its path.
   - `kimi` (Kimi Code)
   - `devin` (the CLI bundled with the Devin desktop app)
   - `mcode` (MiniMax Code CLI)
@@ -101,6 +102,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | `codex` | Codex built-in default when `-m` is omitted (currently flagship `gpt-6.3-astra`, `-e medium`) | `-e high` (pass `-m gpt-6.2-sol` when 500K context, lower quota, or `ultrafast` is preferred; reserve `-e ultra`/`-e persistent` for explicit requests) |
 | `claude` | `opus` (`-e medium`) | `opus` (`-e high`) |
 | `qoder` | `Step-5` (`-e medium`) | `Step-5` (`-e high`; pass `-m MiniMax-M4` for heavy/high-stakes tasks) |
+| `codebuddy` | CLI default model (`-e medium`) | CLI default model (`-e high`) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
 | `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and the runner retries eligible SQLite startup locks once) |
@@ -116,11 +118,14 @@ Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the use
 | `codex` | ✅ | ✅ | ✅ `--ignore-user-config` | ✅ `--base`/`--commit`/`--uncommitted` |
 | `claude` | ✅ (never with `--resume`/`--fork`) | ✅ | ✅ project/local settings (MCP disabled) | ❌ |
 | `qoder` | ✅ (same) | ✅ | ✅ project/local settings (MCP disabled) | ❌ |
+| `codebuddy` | ✅ `--no-session-persistence` | ✅ | ✅ project/local settings (MCP disabled) | ❌ |
 | `kimi` | ❌ | ✅ resolves the new session ID | ❌ user config retained | ❌ |
 | `devin` | ❌ | ❌ | ❌ user config retained | ❌ |
 | `minimax` | ❌ | ❌ | ❌ user config retained | ❌ |
 | `pi` | ✅ `--no-session` | ✅ resolves the new session ID | ❌ user config retained | ❌ |
 | `opencode` | ✅ `--archived` (retained) | ✅ records the new `sessionID` | ❌ user config retained | ❌ |
+
+For CodeBuddy, `-e` accepts `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` with or without `-m`. The runner starts `codebuddy -p` in the directory specified by `-C` and sends the task over UTF-8 stdin. CodeBuddy's own `-w` creates a worktree. When available, `credits` shows the session total, including prior turns on resume.
 
 For Pi, `-e` maps to the CLI's `--thinking` and accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The runner's `--thinking <auto|on|off>` controls the reasoning preview. Pi accepts a session ID or JSONL path for `--resume` and `--fork`. To resume by path, use a file with a valid session header whose working directory matches `-C`. Use `--fork` to bring a session into another checkout. Resuming or forking without `--review` restores Pi's read, write, edit, and shell tools.
 
@@ -128,7 +133,7 @@ For OpenCode, `-m provider/model -e <effort>` becomes `--model provider/model#<e
 
 `--ephemeral` is mutually exclusive with `--resume` and `--fork` and skips writing `sid`. OpenCode stores the session in archived form and hides it from default session lists. Kimi, Devin, and MiniMax reject this flag at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
 
-Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to keep project and local settings while disabling unconfigured MCP servers.
+Claude, Qoder, and CodeBuddy use `--setting-sources project,local --strict-mcp-config` to keep project and local settings while disabling unconfigured MCP servers.
 
 ## Common commands
 
@@ -152,11 +157,13 @@ Use `--review` for parallel reviews, plan critique, or a final read-only review.
 | --- | --- | --- |
 | `sandbox` | Codex | Both custom and native diff reviews use `--sandbox read-only -c approval_policy=never` |
 | `tools` | Pi | Only `read`, `grep`, `find`, and `ls` are available. Extensions and MCP are disabled. Choose a model that works without extensions |
-| `prompt` | Claude, Qoder, Kimi, Devin, MiniMax, OpenCode | Relies on instructions or agent settings. File writes remain possible |
+| `prompt` | Claude, Qoder, CodeBuddy, Kimi, Devin, MiniMax, OpenCode | Relies on instructions or agent settings. File writes remain possible |
 
 Use `--strict-read-only` with `--review` or a Codex diff target (`--base`, `--commit`, `--uncommitted`). Strict mode accepts only Codex and Pi. It requires the output directory and report outside the checkout, rejects links into it, and rejects output files with multiple hard links. Choose Codex for filesystem-level enforcement. Native diff targets take no prompt. Empty or whitespace-only values for `--base` and `--commit` are invalid.
 
 Pi reviews skip startup package installs. The runner stops before launching Pi if it would migrate `.pi/commands`, create a settings lock next to `.pi/settings.json` in the checkout, or use an agent configuration directory inside the checkout. If the session directory is inside the checkout, use `--ephemeral` for a one-off review or configure external session storage to keep the review resumable.
+
+The runner passes `--dangerously-skip-permissions` to CodeBuddy even for reviews. High-risk operations can still require confirmation. Review protection is prompt-only, so `--strict-read-only` is rejected.
 
 OpenCode reviews use `--agent plan` and a prompt that forbids writing plan files or modifying files via shell commands or other tools. They retain user configuration and use `--auto` to approve permissions that are not explicitly denied; the prompt does not guarantee read-only behavior. Use an OS sandbox for filesystem-level read-only enforcement.
 
@@ -203,7 +210,7 @@ Use `-d` to choose the output directory and `--output` (also `-o` or `--out-file
 | `sid` | Confirmed session ID for `--resume` or `--fork`. For Pi, the file is written only after the session file is found on disk. Resuming by path records the canonical absolute path. |
 | `exit` | Final exit code |
 
-All eight backends require a normal exit, no unresolved structured errors, and a non-blank final report saved for this run to return `0`. Progress notes, tool calls, and reasoning alone do not qualify. Resume from a confirmed `sid` file. A supplied or generated ID alone does not confirm a session.
+All nine backends require a normal exit, no unresolved structured errors, and a non-blank final report saved for this run to return `0`. Progress notes, tool calls, and reasoning alone do not qualify. Resume from a confirmed `sid` file. A supplied or generated ID alone does not confirm a session.
 
 The runner writes `result.json` at finalization. Argument errors and `--doctor` do not create run records. The file contains `backend`, `mode` (`exec`, `review`, `resume`, `fork`), `effort`, `review_protection` (`null` outside reviews), `status` (`success`, `failed`, `timeout`, `canceled`), `exit_code`, `failure_kind`, `steps`, `elapsed_seconds`, `work_started`, `session_confirmed`, `report_complete`, and `report_source`. Devin reports come from `sqlite` or `stdout`. Check for `failure_kind=missing_report` when a final answer is absent. Use `status` to detect timeouts because a backend can also exit with `124` on its own.
 
@@ -217,11 +224,11 @@ After an isolated auth, connection, or provider failure, retry directly with `--
 
 ## Environment variables and local config
 
-Only Codex, Claude, and Qoder support explicit `--ignore-user-config`. Only Codex supports `--skip-git-repo-check`. Kimi and Devin reject `-e`. The runner rejects unsupported combinations before launch.
+Only Codex, Claude, Qoder, and CodeBuddy support explicit `--ignore-user-config`. Only Codex supports `--skip-git-repo-check`. Kimi and Devin reject `-e`. The runner rejects unsupported combinations before launch.
 
 Run `python3 scripts/run_worker.py --doctor` to check local configuration, CLI paths and versions, and Codex provider detection. Add a backend name, such as `--doctor codex`, to check one backend. The check also lists any nested host variable names it detects and requires no prompt or model call.
 
-Version probes and tasks use the same child environment rules. The runner removes `QODER_AGENT_SDK_ENTRYPOINT` for Qoder and `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, and `CLAUDE_CODE_SESSION_ID` for Claude. These rules also apply with `--include-user-config`. Authentication variables pass through to the child.
+Version probes and tasks use the same child environment rules. The runner removes `QODER_AGENT_SDK_ENTRYPOINT` for Qoder and `CLAUDECODE`, `CLAUDE_CODE_ENTRYPOINT`, and `CLAUDE_CODE_SESSION_ID` for Claude. For CodeBuddy it clears parent session, project, request, tool, and model markers, including `CODEBUDDY`, `CODEBUDDY_SESSION_ID` and the `CLAUDE_SESSION_ID` alias. These rules also apply with `--include-user-config`. Authentication variables pass through to the child.
 
 | Variable / Config | Purpose |
 | --- | --- |
@@ -259,7 +266,7 @@ agent-worker/
 │   ├── config.py            # Capabilities, executable lookup and configuration
 │   ├── runtime.py           # Processes, signals and pipes
 │   ├── reporting.py         # Progress, run records and report validation
-│   └── backends/            # Seven adapters, with one shared by Claude and Qoder
+│   └── backends/            # Seven adapters, with one shared by Claude, Qoder and CodeBuddy
 ├── tests/
 │   └── test_run_worker.py   # End-to-end unit tests
 ├── README.md

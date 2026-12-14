@@ -32,6 +32,7 @@ BACKEND_SPECS = {
     "codex": BackendSpec("Codex", "codex", "sandbox", supports_isolation=True),
     "claude": BackendSpec("Claude", "claude", supports_isolation=True),
     "qoder": BackendSpec("Qoder", "qodercli", supports_isolation=True),
+    "codebuddy": BackendSpec("CodeBuddy", "codebuddy", supports_isolation=True),
     "kimi": BackendSpec("Kimi", "kimi", supports_effort=False, supports_ephemeral=False),
     "devin": BackendSpec("Devin", "devin", supports_effort=False, supports_fork=False, supports_ephemeral=False),
     "minimax": BackendSpec("MiniMax", "mcode", supports_fork=False, supports_ephemeral=False),
@@ -44,6 +45,13 @@ ISOLATED_BACKENDS = tuple(name for name, spec in BACKEND_SPECS.items() if spec.s
 NESTED_HOST_ENV = {
     "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
     "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
+    "codebuddy": (
+        "CODEBUDDY", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID",
+        "CODEBUDDY_PROJECT_DIR", "CLAUDE_PROJECT_DIR",
+        "CODEBUDDY_SESSION_KIND", "CODEBUDDY_SESSION_NAME", "CODEBUDDY_SESSION_LOG",
+        "CODEBUDDY_CONVERSATION_REQUEST_ID", "CODEBUDDY_CONVERSATION_MESSAGE_ID",
+        "CODEBUDDY_ROOT_REQUEST_ID", "CODEBUDDY_TOOL_CALL_ID", "CODEBUDDY_CURRENT_MODEL_ID",
+    ),
     "pi": ("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"),
     "opencode": ("OPENCODE", "OPENCODE_SESSION_ID"),
 }
@@ -52,6 +60,7 @@ FALLBACK_BINS = {
     "codex": [],
     "claude": ["~/.npm-global/bin/claude", "~/.local/bin/claude"],
     "qoder": ["~/.qoder/entry/qodercli", "~/.local/bin/qodercli"],
+    "codebuddy": ["~/.npm-global/bin/codebuddy", "~/.local/bin/codebuddy", "~/.codebuddy/bin/codebuddy"],
     "kimi": ["~/.kimi-code/bin/kimi", "~/.local/bin/kimi"],
     "devin": [
         "/Applications/Devin.app/Contents/Resources/app/extensions/windsurf/devin/bin/devin",
@@ -73,6 +82,9 @@ if WINDOWS:
             rf"%APPDATA%\npm\{name}.cmd",
         ]
     FALLBACK_BINS["qoder"].insert(0, r"%USERPROFILE%\.qoder\entry\qodercli.exe")
+    FALLBACK_BINS["codebuddy"][:0] = [
+        rf"%USERPROFILE%\.codebuddy\bin\codebuddy.{ext}" for ext in ("exe", "cmd")
+    ]
     FALLBACK_BINS["kimi"].insert(0, r"%USERPROFILE%\.kimi-code\bin\kimi.exe")
     FALLBACK_BINS["devin"][:0] = [
         rf"%LOCALAPPDATA%\devin\cli\bin\devin.{ext}" for ext in ("exe", "cmd")
@@ -89,6 +101,7 @@ if WINDOWS:
 
 
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
+CODEBUDDY_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 OPENCODE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 CODEX_PROVIDER_STRINGS = ("base_url", "env_key", "env_key_instructions", "experimental_bearer_token", "wire_api")
@@ -198,7 +211,7 @@ def resolve_bin(backend: str, *, cwd=None) -> str:
 
 def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
     backend = args.backend
-    if backend == "codex":
+    if backend in ("codex", "codebuddy", "minimax"):
         return args.model or "", args.effort or ("high" if is_review else "medium")
     if backend == "claude":
         return args.model or "opus", args.effort or ("high" if is_review else "medium")
@@ -206,8 +219,6 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
         return args.model or "Step-5", args.effort or ("high" if is_review else "medium")
     if backend == "devin":
         return args.model or "swe-2-1-high", ""
-    if backend == "minimax":
-        return args.model or "", args.effort or ("high" if is_review else "medium")
     if backend in ("pi", "opencode"):
         return args.model or "", args.effort or ""
     return args.model or "", ""

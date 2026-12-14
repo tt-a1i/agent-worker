@@ -15,6 +15,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import uuid
 import warnings
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, call, patch
@@ -421,7 +422,7 @@ class WorkerTests(unittest.TestCase):
         write_boundary_en = "do not run git commit or git push"
         progress_hint_zh = "工具调用之间的过渡进度说明"
         write_boundary_zh = "不要执行 git commit 或 git push"
-        for backend in ("codex", "claude", "qoder", "kimi", "devin", "minimax"):
+        for backend in ("codex", "claude", "qoder", "codebuddy", "kimi", "devin", "minimax"):
             with self.subTest(backend=backend):
                 prompt_file = self.path("received-prompt")
                 argv_file = self.path("received-argv")
@@ -481,7 +482,7 @@ class WorkerTests(unittest.TestCase):
                     self.assertIn(text, prompt)
                 self.assertNotIn(write_boundary_en, prompt + " ".join(argv))
                 self.assertNotIn(write_boundary_zh, prompt + " ".join(argv))
-                if backend in ("claude", "qoder", "minimax"):
+                if backend in ("claude", "qoder", "codebuddy", "minimax"):
                     self.assertNotIn(progress_hint_en, prompt)
                     self.assertEqual(sum(arg.count(progress_hint_en) for arg in argv), 1)
                 if backend == "kimi":
@@ -505,7 +506,7 @@ class WorkerTests(unittest.TestCase):
                 else:
                     flag = "-S" if backend == "kimi" else ("--session" if backend == "minimax" else "-r")
                     self.assertEqual(argv[argv.index(flag) + 1], sid)
-                if backend in ("claude", "qoder", "minimax"):
+                if backend in ("claude", "qoder", "codebuddy", "minimax"):
                     self.assertNotIn(progress_hint_zh, prompt)
                     self.assertEqual(sum(arg.count(progress_hint_zh) for arg in argv), 1)
 
@@ -561,10 +562,18 @@ class WorkerTests(unittest.TestCase):
         markers = {
             "qoder": ("QODER_AGENT_SDK_ENTRYPOINT",),
             "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
+            "codebuddy": (
+                "CODEBUDDY", "CODEBUDDY_SESSION_ID", "CLAUDE_SESSION_ID",
+                "CODEBUDDY_PROJECT_DIR", "CLAUDE_PROJECT_DIR",
+                "CODEBUDDY_SESSION_KIND", "CODEBUDDY_SESSION_NAME", "CODEBUDDY_SESSION_LOG",
+                "CODEBUDDY_CONVERSATION_REQUEST_ID", "CODEBUDDY_CONVERSATION_MESSAGE_ID",
+                "CODEBUDDY_ROOT_REQUEST_ID", "CODEBUDDY_TOOL_CALL_ID", "CODEBUDDY_CURRENT_MODEL_ID",
+            ),
         }
         env = {key: "parent-marker" for keys in markers.values() for key in keys}
         env.update(QODER_SDK_ACCESS_TOKEN="mock-token", QODER_PERSONAL_ACCESS_TOKEN="mock-pat",
-                   ANTHROPIC_API_KEY="mock-key", ANTHROPIC_BASE_URL="https://example.invalid")
+                   ANTHROPIC_API_KEY="mock-key", ANTHROPIC_BASE_URL="https://example.invalid",
+                   CODEBUDDY_API_KEY="mock-key", CODEBUDDY_CONFIG_DIR=str(self.dir))
         for backend, removed in markers.items():
             expected = {key: None if key in removed else value for key, value in env.items()}
             mock = self.write_mock(backend, f"""
@@ -598,8 +607,9 @@ class WorkerTests(unittest.TestCase):
         outdir = self.path("doctor-output")
         argv_file = self.path("doctor-argv")
         env = self.env_for("codex", mock, {"AGENT_WORKER_CONFIG": str(config), "MOCK_ARGV": str(argv_file)})
-        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN", "MINIMAX", "PI"):
-            env[f"AGENT_WORKER_{backend}_BIN"] = str(self.dir / f"absent-{backend}")
+        for backend in worker_config.BACKENDS:
+            if backend != "codex":
+                env[f"AGENT_WORKER_{backend.upper()}_BIN"] = str(self.dir / f"absent-{backend}")
         for flags in ([], ["codex"], ["claude"]):
             with self.subTest(flags=flags):
                 proc = subprocess.run(
@@ -664,6 +674,8 @@ class WorkerTests(unittest.TestCase):
             ("codex", 'print(json.dumps({"type": "turn.failed", "error": {"message": "HTTP 401"}}))\n', 1),
             ("claude", 'print(json.dumps({"type": "result", "is_error": True, "subtype": "error_during_execution", '
                        '"errors": ["Not logged in"]}))\n', 1),
+            ("codebuddy", 'print(json.dumps({"type": "result", "is_error": True, "subtype": "error_during_execution", '
+                          '"errors": ["Request failed"], "errors_info": [None, {"status": 403}]}))\n', 1),
             ("qoder", 'print("Proxy connection refused", file=sys.stderr)\nsys.exit(3)\n', 3),
         ):
             mock = self.write_mock(backend, body)
@@ -943,18 +955,19 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("--strict-mcp-config", json.loads(argv_file.read_text(encoding="utf-8")))
 
-    def test_claude_fork_does_not_publish_parent_sid(self):
-        outdir = self.path("fork-sid")
-        mock = self.write_mock("claude", """
-            print(json.dumps({"type": "result", "session_id": "parent-sid", "result": "boom"}), flush=True)
-            sys.exit(1)
-        """)
-        proc, _ = self.run_cli("claude", mock, "--fork", "parent-sid", prompt="go", outdir=outdir)
-        self.assertEqual(proc.returncode, 1, proc.stderr)
-        self.assertFalse((outdir / "sid").exists())
+    def test_claude_like_fork_does_not_publish_parent_sid(self):
+        for backend in ("claude", "qoder", "codebuddy"):
+            with self.subTest(backend=backend):
+                mock = self.write_mock(backend, """
+                    print(json.dumps({"type": "result", "session_id": "parent-sid", "result": "boom"}))
+                    sys.exit(1)
+                """)
+                proc, outdir = self.run_cli(backend, mock, "--fork", "parent-sid", prompt="go")
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertFalse((outdir / "sid").exists())
 
-    def test_claude_and_qoder_do_not_publish_sid_on_immediate_crash(self):
-        for backend in ("claude", "qoder"):
+    def test_claude_like_backends_do_not_publish_sid_on_immediate_crash(self):
+        for backend in ("claude", "qoder", "codebuddy"):
             with self.subTest(backend=backend):
                 mock = self.write_mock(backend, "sys.exit(23)\n")
                 proc, outdir = self.run_cli(backend, mock, prompt="go")
@@ -1009,6 +1022,196 @@ class WorkerTests(unittest.TestCase):
         argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
+
+    # --------------------------------------------------------------- codebuddy
+
+    def test_codebuddy_default_exec_uses_repo_and_utf8_stdin(self):
+        argv_file = self.path("argv")
+        prompt = "检查解析器 🚀\n" + "line & %PATH%\n" * 1000
+        prompt_file = self.path("stdin")
+        mock = self.write_mock("codebuddy", """
+            assert os.path.samefile(os.getcwd(), os.environ["MOCK_REPO"])
+            with open(os.environ["MOCK_STDIN"], "wb") as fh:
+                fh.write(sys.stdin.buffer.read())
+            print(json.dumps({"type": "system", "subtype": "init", "session_id": "confirmed"}))
+            print(json.dumps({"type": "result", "subtype": "success", "result": "done", "total_cost_usd": 0,
+                              "_meta": {"codebuddy.ai/sessionCost": {"total": {"hasCredits": False, "credits": 0}}}}))
+        """)
+        proc, outdir = self.run_cli("codebuddy", mock, stdin_text=prompt, env_extra={
+            "MOCK_ARGV": str(argv_file), "MOCK_REPO": str(self.repo), "MOCK_STDIN": str(prompt_file),
+        })
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(prompt_file.read_text(encoding="utf-8"), prompt)
+        self.assertIn("[start] codebuddy default (medium)", proc.stdout)
+        self.assertNotIn("credits=", proc.stdout)
+        self.assertNotIn("cost_usd=", proc.stdout)
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
+        self.assertEqual(argv[:4], ["-p", "--verbose", "--output-format", "stream-json"])
+        self.assertIn("--dangerously-skip-permissions", argv)
+        for flag in ("--model", "-m", "-w", "--worktree", "-r", "--no-session-persistence"):
+            self.assertNotIn(flag, argv)
+        self.assertEqual(argv[argv.index("--effort") + 1], "medium")
+        self.assertEqual(argv[argv.index("--append-system-prompt") + 1],
+                         f"{reporting.PROGRESS_HINT} {reporting.DEFAULT_WRITE_BOUNDARIES}")
+        self.assertIn("--strict-mcp-config", argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project,local")
+        self.assertEqual(uuid.UUID(argv[argv.index("--session-id") + 1]).version, 4)
+        self.assertEqual(self.read(outdir, "sid").strip(), "confirmed")
+
+    def test_codebuddy_review_effort_and_config_overrides(self):
+        argv_file = self.path("argv")
+        mock = self.write_mock("codebuddy", """
+            print(json.dumps({"type": "result", "result": "reviewed"}))
+        """)
+        for flags, effort, isolated in (
+            (("--review", "--include-user-config"), "high", False),
+            (("--review", "--ignore-user-config", "-e", "minimal"), "minimal", True),
+            ((), "medium", False),
+        ):
+            with self.subTest(flags=flags):
+                proc, outdir = self.run_cli("codebuddy", mock, *flags, prompt="inspect", env_extra={
+                    "MOCK_ARGV": str(argv_file),
+                    "AGENT_WORKER_INCLUDE_USER_CONFIG": "0" if "--include-user-config" in flags else "codebuddy",
+                })
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertNotIn("--model", argv)
+                self.assertEqual(argv[argv.index("--effort") + 1], effort)
+                self.assertEqual(json.loads(self.read(outdir, "result.json"))["effort"], effort)
+                self.assertEqual("--strict-mcp-config" in argv, isolated)
+                self.assertEqual("--setting-sources" in argv, isolated)
+                if isolated:
+                    self.assertEqual(argv[argv.index("--setting-sources") + 1], "project,local")
+                if "--review" in flags:
+                    self.assertIn(f"default ({effort}) mode=review protection=prompt", proc.stdout)
+                    self.assertEqual(argv[argv.index("--append-system-prompt") + 1], reporting.PROGRESS_HINT_EN)
+
+    def test_codebuddy_explicit_model_and_effort(self):
+        argv_file = self.path("argv")
+        mock = self.write_mock("codebuddy", 'print(json.dumps({"type": "result", "result": "done"}))')
+        for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            with self.subTest(effort=effort):
+                proc, _ = self.run_cli("codebuddy", mock, "-m", "hy3", "-e", effort, prompt="go",
+                                       env_extra={"MOCK_ARGV": str(argv_file)})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertEqual(argv[argv.index("--model") + 1], "hy3")
+                self.assertEqual(argv[argv.index("--effort") + 1], effort)
+        for effort in ("", "off", "ultra", "HIGH"):
+            with self.subTest(invalid=effort):
+                proc, outdir = self.run_cli("codebuddy", mock, "-e", effort, prompt="go")
+                self.assertEqual(proc.returncode, 2, proc.stderr)
+                self.assertIn("codebuddy backend --effort must be one of", proc.stderr)
+                self.assertFalse(outdir.exists())
+
+    def test_codebuddy_session_modes_publish_only_confirmed_ids(self):
+        argv_file = self.path("argv")
+        mock = self.write_mock("codebuddy", """
+            print(json.dumps({"type": "system", "subtype": "init", "session_id": "parent"}))
+            if "--fork-session" in sys.argv:
+                print(json.dumps({"type": "system", "subtype": "init", "session_id": "child"}))
+            print(json.dumps({"type": "assistant", "parent_tool_use_id": "agent",
+                              "session_id": "subagent", "message": {"content": []}}))
+            print(json.dumps({"type": "result", "result": "done"}))
+        """)
+        for flags, expected, sid in (
+            (("--resume", "parent"), ["-r", "parent"], "parent"),
+            (("--fork", "parent"), ["-r", "parent", "--fork-session"], "child"),
+            (("--ephemeral",), ["--no-session-persistence"], None),
+        ):
+            with self.subTest(flags=flags):
+                proc, outdir = self.run_cli("codebuddy", mock, *flags, prompt="go",
+                                            env_extra={"MOCK_ARGV": str(argv_file)})
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertNotIn("--session-id", argv)
+                self.assertEqual(argv[-len(expected):], expected)
+                self.assertEqual(json.loads(self.read(outdir, "result.json"))["session_confirmed"], bool(sid))
+                if sid:
+                    self.assertEqual(self.read(outdir, "sid").strip(), sid)
+                else:
+                    self.assertFalse((outdir / "sid").exists())
+        for flag in ("--resume", "--fork"):
+            proc, outdir = self.run_cli("codebuddy", mock, "--ephemeral", flag, "parent", prompt="go")
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn("--ephemeral cannot be combined", proc.stderr)
+            self.assertFalse(outdir.exists())
+
+    def test_codebuddy_stream_tools_thinking_and_session_credits(self):
+        mock = self.write_mock("codebuddy", """
+            def emit(block, stop=None, mid="m1"):
+                print(json.dumps({"type": "assistant", "message": {
+                    "id": mid, "content": [block], "stop_reason": stop}}))
+            emit({"type": "thinking", "thinking": "Trace the failure"})
+            emit({"type": "text", "text": "Fixing the parser"})
+            for tid, name, args in [
+                ("1", "Edit", {"file_path": os.path.abspath("parser.py")}),
+                ("1", "Edit", {"file_path": "duplicate.py"}),
+                ("2", "NotebookEdit", {"notebook_path": "demo.ipynb"}),
+                ("3", "PowerShell", {"command": "python -m unittest"}),
+                ("4", "Agent", {"description": "Check callers"}),
+            ]:
+                emit({"type": "tool_use", "id": tid, "name": name, "input": args}, "tool_use")
+            print(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "3", "content": "passed"}]}}))
+            emit({"type": "text", "text": "Final answer"}, mid="m2")
+            print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                              "result": "Final answer", "session_id": "sid-1", "total_cost_usd": 0,
+                              "_meta": {"codebuddy.ai/sessionCost": {"total": {
+                                  "hasCredits": True, "credits": 1.25}}}}))
+        """)
+        for thinking in ("on", "off"):
+            with self.subTest(thinking=thinking):
+                proc, outdir = self.run_cli("codebuddy", mock, "--thinking", thinking, prompt="go")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual("[thought] Trace the failure" in proc.stdout, thinking == "on")
+                for text in ("[note] Fixing the parser", "[edit] parser.py", "[edit] demo.ipynb",
+                             "[test] running", "[agent] Check callers", "[done] ok steps=4 credits=1.25"):
+                    self.assertIn(text, proc.stdout)
+                self.assertNotIn("duplicate.py", proc.stdout)
+                self.assertNotIn("Final answer", proc.stdout)
+                self.assertEqual(self.read(outdir, "out.md"), "Final answer")
+                self.assertEqual(self.read(outdir, "sid").strip(), "sid-1")
+                self.assertIn("Trace the failure", self.read(outdir, "events.jsonl"))
+
+    def test_codebuddy_errors_and_interrupted_success_are_failures(self):
+        for event, detail in (
+            ({"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "errors": ["Not logged in"], "errors_info": [{"status": 401}]}, "Not logged in"),
+            ({"type": "error", "message": "connection failed"}, "connection failed"),
+            ({"type": "result", "subtype": "success", "is_error": False,
+              "terminal_reason": "aborted_tools", "result": "unfinished"}, "aborted_tools"),
+            ({"type": "result", "subtype": "success", "is_error": False,
+              "terminal_reason": "aborted_streaming", "result": ""}, "aborted_streaming"),
+        ):
+            with self.subTest(detail=detail):
+                mock = self.write_mock("codebuddy", f"print(json.dumps({event!r}))")
+                proc, outdir = self.run_cli("codebuddy", mock, prompt="go")
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(detail, self.read(outdir, "failure.md"))
+                self.assertEqual(json.loads(self.read(outdir, "events.jsonl")), event)
+                info = json.loads(self.read(outdir, "result.json"))
+                self.assertFalse(info["report_complete"])
+                self.assertEqual(info["failure_kind"], "backend_error")
+
+    def test_codebuddy_doctor_uses_override_and_repo(self):
+        mock = self.write_mock("codebuddy", """
+            assert sys.argv[1:] == ["--version"]
+            assert os.path.samefile(os.getcwd(), os.environ["MOCK_REPO"])
+            print("2.191.1 mock")
+        """)
+        for binary in (mock, self.path("missing")):
+            with self.subTest(binary=binary):
+                env = self.env_for("codebuddy", binary, {"MOCK_REPO": str(self.repo)})
+                proc = subprocess.run([sys.executable, str(SCRIPT), "--doctor", "codebuddy", "-C", str(self.repo)],
+                                      capture_output=True, encoding="utf-8", env=env, timeout=10)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("CodeBuddy · 已启用 · include_user_config: 隔离", proc.stdout)
+                if binary == mock:
+                    self.assertIn(f"{mock} · 2.191.1 mock", proc.stdout)
+                else:
+                    self.assertIn("AGENT_WORKER_CODEBUDDY_BIN", proc.stdout)
+        self.assertEqual(list(self.repo.iterdir()), [])
 
     def test_devin_default_model_is_swe_2_1_high(self):
         argv_file = self.dir / "devin-default-argv.json"
@@ -1471,12 +1674,12 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn("最终答复没有非空白文本", self.read(outdir, "failure.md"))
 
-    def test_pi_help_lists_supported_flags(self):
+    def test_help_lists_backends_supporting_ephemeral_and_thinking(self):
         proc = self.run_argv("pi", self.path("missing-pi"), ["--help"])
         self.assertEqual(proc.returncode, 0, proc.stderr)
         help_text = " ".join(proc.stdout.split())
-        self.assertIn("codex/claude/qoder/pi/opencode only", help_text)
-        self.assertIn("codex/claude/qoder/devin/minimax/pi/opencode", help_text)
+        self.assertIn("codex, claude, qoder, codebuddy, pi, opencode only", help_text)
+        self.assertIn("codex, claude, qoder, codebuddy, devin, minimax, pi, opencode", help_text)
 
     def test_pi_doctor_parses_version_after_warnings_and_accepts_config(self):
         config = self.path("pi-config.json")
@@ -2592,6 +2795,7 @@ class WorkerTests(unittest.TestCase):
                 {"type": "turn.completed"}]),
             ("claude", "prompt", "result", [result]),
             ("qoder", "prompt", "result", [result]),
+            ("codebuddy", "prompt", "result", [result]),
             ("kimi", "prompt", "assistant", [{"role": "assistant", "content": answer}]),
             ("minimax", "prompt", "exec.completed", [
                 {"type": "exec.completed", "result": {"status": "succeeded", "output": answer}}]),
@@ -2639,11 +2843,11 @@ class WorkerTests(unittest.TestCase):
         cases = [("codex", ["--strict-read-only"], "requires --review")]
         for flag in ("--base", "--commit"):
             cases.extend(("codex", [flag, value], "non-empty") for value in ("", " \t"))
-        for backend in ("claude", "qoder", "kimi", "devin", "minimax", "opencode", "pi"):
+        for backend in ("claude", "qoder", "codebuddy", "kimi", "devin", "minimax", "opencode", "pi"):
             cases.append((backend, ["--skip-git-repo-check"], "--skip-git-repo-check"))
             if backend != "pi":
                 cases.append((backend, ["--strict-read-only", "--review"], "prompt-only"))
-            if backend not in ("claude", "qoder"):
+            if backend not in ("claude", "qoder", "codebuddy"):
                 cases.append((backend, ["--ignore-user-config"], "--ignore-user-config"))
             if backend in ("kimi", "devin"):
                 cases.append((backend, ["-e", "high"], "--effort"))
@@ -2687,7 +2891,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(list(self.repo.iterdir()), [])
 
     def test_prompt_review_with_progress_does_not_recommend_direct_retry(self):
-        for backend in ("claude", "qoder"):
+        for backend in ("claude", "qoder", "codebuddy"):
             mock = self.write_mock(backend, """
                 print(json.dumps({"type": "assistant", "message": {"content": [
                     {"type": "tool_use", "name": "Bash", "id": "one"}]}}))
@@ -2709,6 +2913,7 @@ class WorkerTests(unittest.TestCase):
                        {"type": "turn.completed"}]),
             ("codex", [note, {"type": "item.started", "item": {"type": "command_execution"}}]),
             ("claude", [tool]), ("qoder", [tool, {"type": "result", "result": " "}]),
+            ("codebuddy", [tool]),
             ("kimi", [{"role": "assistant", "content": "stale"},
                       {"role": "assistant", "content": text, "tool_calls": [{"id": "tool"}]}]),
             ("minimax", [note, {"type": "turn.completed"}]),
@@ -2882,6 +3087,7 @@ class WorkerTests(unittest.TestCase):
         cases = (
             ("codex", (), self.dir, '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'),
             ("claude", (), self.repo, '{"type":"result","result":"done"}'),
+            ("codebuddy", (), self.repo, '{"type":"result","result":"done"}'),
             ("qoder", (), self.dir, '{"type":"result","result":"done"}'),
             ("kimi", (), self.repo, '{"role":"assistant","content":"done"}'),
             ("kimi", ("--fork", "parent"), self.dir, '{"role":"assistant","content":"done"}'),

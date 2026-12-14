@@ -3,10 +3,11 @@ name: agent-worker
 description: >-
   Delegate repository implementation, debugging, plan/architecture critique, or
   independent cross-model code review to local coding agents (`codex`, `claude`,
-  `qoder`, `kimi`, `devin`, `minimax`, `pi`, `opencode`) from any host agent (Claude Code, Codex,
-  Antigravity, Cursor, etc.). Use when the user asks to delegate to
-  Codex/Claude/Qoder/Kimi/Devin/MiniMax/Pi/OpenCode or when a task materially benefits from an
-  autonomous edit-verify loop, parallel read-only reviews, or a fresh
+  `qoder`, `codebuddy`, `kimi`, `devin`, `minimax`, `pi`, `opencode`) from any host
+  agent (Claude Code, Codex, Antigravity, Cursor, etc.). Use when the user asks
+  to delegate to Codex, Claude, Qoder, CodeBuddy, WorkBuddy, Kimi, Devin, MiniMax,
+  Pi or OpenCode, or when a task materially benefits from an autonomous
+  edit-verify loop, parallel read-only reviews, or a fresh
   second-opinion critique of a design plan or diff.
 ---
 
@@ -30,9 +31,12 @@ Delegate when an edit-test loop, independent review or plan critique will resolv
 | Codex | CLI default, medium | CLI default, high |
 | Claude | opus, medium | opus, high |
 | Qoder | Step-5, medium | Step-5, high |
+| CodeBuddy | CLI default, medium | CLI default, high |
 | MiniMax | mcode default, medium | mcode default, high |
 | Devin | swe-2-1-high | same |
 | Kimi, Pi, OpenCode | local defaults | same |
+
+Use `codebuddy` for Tencent's CodeBuddy Code / WorkBuddy CLI (npm `@tencent-ai/codebuddy-code`, verified with v2.191.1). Reviews rely on the prompt alone.
 
 Use `-m` for a model override. Check [backend options and session support](references/backends.md) before overriding effort, isolation, tiers or storage, or troubleshooting Windows shims. Run `--doctor [backend]` to check local configuration and CLI versions without a model call.
 
