@@ -15,6 +15,7 @@ import time
 if not __package__:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
+from scripts.backends.agy import run_agy
 from scripts.backends.claude_like import run_claude_like
 from scripts.backends.codex import run_codex
 from scripts.backends.devin import run_devin
@@ -23,7 +24,7 @@ from scripts.backends.minimax import run_minimax
 from scripts.backends.opencode import run_opencode
 from scripts.backends.pi import run_pi
 from scripts.config import (
-    BACKENDS, BACKEND_SPECS, OPENCODE_EFFORTS, PI_EFFORTS, WINDOWS,
+    AGY_EFFORTS, BACKENDS, BACKEND_SPECS, OPENCODE_EFFORTS, PI_EFFORTS, WINDOWS,
     _BackendNotFound, _missing_bin_message, allowed_backends, detect_codex_provider, load_local_config,
     resolve_bin, resolve_user_config,
 )
@@ -110,7 +111,7 @@ def run_doctor(ap, args, cfg_path, config, allowed) -> int:
         nested_keys = nested_host_env_keys(backend)
         if nested_keys:
             print(f"  嵌套宿主变量: 已检测到 {', '.join(nested_keys)}（启动时将自动清理）")
-        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax", "pi", "opencode") else None
+        cwd = os.path.abspath(args.repo) if backend in ("claude", "kimi", "devin", "minimax", "pi", "opencode", "agy") else None
         try:
             path = resolve_bin(backend, cwd=cwd)
         except _BackendNotFound:
@@ -175,6 +176,8 @@ def main() -> int:
         ap.error(f"{args.backend} backend does not support --ephemeral")
     if args.ephemeral and (args.resume is not None or args.fork is not None):
         ap.error("--ephemeral cannot be combined with --resume or --fork")
+    if args.backend == "agy" and args.effort is not None and args.effort not in AGY_EFFORTS:
+        ap.error(f"agy backend --effort must be one of: {', '.join(AGY_EFFORTS)}")
     if args.backend == "pi" and args.effort and args.effort not in PI_EFFORTS:
         ap.error(f"pi backend --effort must be one of: {', '.join(PI_EFFORTS)}")
     if args.backend == "opencode" and args.effort is not None:
@@ -273,6 +276,8 @@ def main() -> int:
             rc, steps, cost = run_pi(ctx, ui)
         elif ctx.backend == "opencode":
             rc, steps, cost = run_opencode(ctx, ui)
+        elif ctx.backend == "agy":
+            rc, steps, cost = run_agy(ctx, ui)
         else:
             rc, steps, cost = run_devin(ctx, ui)
     except _BackendNotFound as exc:

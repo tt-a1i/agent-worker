@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, `minimax`, `pi`, and `opencode` CLIs as disciplined background workers and cross-model reviewers.**
+**Let any host AI agent (Claude Code, Codex, Antigravity, Cursor, etc.) orchestrate local `codex`, `claude`, `qoder`, `kimi`, `devin`, `minimax`, `pi`, `opencode`, and `agy` CLIs as disciplined background workers and cross-model reviewers.**
 
 *One unified runner · Glanceable live progress · Isolated raw logs and concise host context · Clean process-group teardown · Zero dependencies*
 
@@ -50,10 +50,10 @@ Each event uses one line with an ASCII tag. Notes follow the prompt language. Th
 
 ## Features
 
-- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all eight backends.
+- **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all nine backends.
 - **Live progress**: Track notes, reasoning previews, edits, tests, subagents and heartbeats via `[note]`, `[thought]`, `[edit]`, `[test]`, `[agent]` and `[hb]`.
 - **Isolated raw logs and concise host context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
-- **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin and MiniMax do not support fork; Kimi resolves the forked session ID automatically).
+- **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin, MiniMax, and Antigravity do not support fork; Kimi resolves the forked session ID automatically).
 - **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
 - **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
 - **UTF-8 streaming** preserves multibyte characters across pipe reads and flushes an unterminated final line. Terminal output uses UTF-8 on Windows.
@@ -72,6 +72,7 @@ Each event uses one line with an ASCII tag. Notes follow the prompt language. Th
   - `mcode` (MiniMax Code CLI)
   - `pi` (Pi Coding Agent, verified with v1.8.0)
   - `opencode` (OpenCode CLI, verified with v2.4.6. Set `AGENT_WORKER_OPENCODE_BIN` to specify its path.)
+  - `agy` (Google Antigravity CLI, verified with v1.5.30. Set `AGENT_WORKER_AGY_BIN` to specify its path.)
 - The runner searches `PATH` and common install locations, including npm batch shims on Windows. You can also set a backend-specific environment variable to point to the executable.
 
 ## Quick start
@@ -106,6 +107,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and the runner retries eligible SQLite startup locks once) |
 | `pi` | Pi chooses the model and thinking level when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/id[:thinking]` and `-e` |
 | `opencode` | OpenCode chooses the model and variant when `-m` and `-e` are omitted | Same defaults, with optional `-m provider/model[#variant]` |
+| `agy` | `gemini-4-neon-high` (passing `-e <level>` without `-m` switches to `gemini-4-neon` + `--effort`) | `gemini-4-neon-high` (or pass explicit `-m <slug>`) |
 
 Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the user explicitly asks for it (`ultrafast` is model-dependent, e.g. `gpt-6.2-sol`). The runner enforces **no default hard timeout**—omit `--timeout` on normal runs and rely on live progress/heartbeats instead of cutting active workers off mid-flight.
 
@@ -121,12 +123,13 @@ Codex keeps `service_tier=default`; do not use `fast`/`ultrafast` unless the use
 | `minimax` | ❌ | ❌ | ❌ user config retained | ❌ |
 | `pi` | ✅ `--no-session` | ✅ resolves the new session ID | ❌ user config retained | ❌ |
 | `opencode` | ✅ `--archived` (retained) | ✅ records the new `sessionID` | ❌ user config retained | ❌ |
+| `agy` | ❌ | ❌ | ❌ user config retained | ❌ |
 
 For Pi, `-e` maps to the CLI's `--thinking` and accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. The runner's `--thinking <auto|on|off>` controls the reasoning preview. Pi accepts a session ID or JSONL path for `--resume` and `--fork`. To resume by path, use a file with a valid session header whose working directory matches `-C`. Use `--fork` to bring a session into another checkout. Resuming or forking without `--review` restores Pi's read, write, edit, and shell tools.
 
 For OpenCode, `-m provider/model -e <effort>` becomes `--model provider/model#<effort>`. The `-e` flag accepts `low`, `medium`, `high`, `xhigh`, and `max` and requires an explicit `-m` without a `#variant`. The runner sends the prompt over stdin, uses `--auto` to approve permissions that OpenCode does not explicitly deny, and requests reasoning events unless `--thinking off` is set.
 
-`--ephemeral` is mutually exclusive with `--resume` and `--fork` and skips writing `sid`. OpenCode stores the session in archived form and hides it from default session lists. Kimi, Devin, and MiniMax reject this flag at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
+`--ephemeral` is mutually exclusive with `--resume` and `--fork` and skips writing `sid`. OpenCode stores the session in archived form and hides it from default session lists. Kimi, Devin, MiniMax, and Antigravity reject this flag at startup. Devin reads events from `sessions.db` and saves the current turn’s final answer from the confirmed session’s main chain. If the database is unavailable, attribution is ambiguous, or the final text is missing, it saves stdout with ANSI control sequences removed and logs the reason.
 
 Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to keep project and local settings while disabling unconfigured MCP servers.
 
@@ -203,7 +206,7 @@ Use `-d` to choose the output directory and `--output` (also `-o` or `--out-file
 | `sid` | Confirmed session ID for `--resume` or `--fork`. For Pi, the file is written only after the session file is found on disk. Resuming by path records the canonical absolute path. |
 | `exit` | Final exit code |
 
-All eight backends require a normal exit, no unresolved structured errors, and a non-blank final report saved for this run to return `0`. Progress notes, tool calls, and reasoning alone do not qualify. Resume from a confirmed `sid` file. A supplied or generated ID alone does not confirm a session.
+All nine backends require a normal exit, no unresolved structured errors, and a non-blank final report saved for this run to return `0`. Progress notes, tool calls, and reasoning alone do not qualify. Resume from a confirmed `sid` file. A supplied or generated ID alone does not confirm a session.
 
 The runner writes `result.json` at finalization. Argument errors and `--doctor` do not create run records. The file contains `backend`, `mode` (`exec`, `review`, `resume`, `fork`), `effort`, `review_protection` (`null` outside reviews), `status` (`success`, `failed`, `timeout`, `canceled`), `exit_code`, `failure_kind`, `steps`, `elapsed_seconds`, `work_started`, `session_confirmed`, `report_complete`, and `report_source`. Devin reports come from `sqlite` or `stdout`. Check for `failure_kind=missing_report` when a final answer is absent. Use `status` to detect timeouts because a backend can also exit with `124` on its own.
 
@@ -232,7 +235,7 @@ Version probes and tasks use the same child environment rules. The runner remove
 | `AGENT_WORKER_<BACKEND>_BIN` | Override the backend executable path, e.g. `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | Override the Devin session database path (default `~/.local/share/devin/cli/sessions.db`) |
 
-For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi, Devin, MiniMax, Pi, and OpenCode always keep user configuration. Pi preserves `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and clears the session and model variables supplied by a parent Pi session.
+For a single run, use `--include-user-config` to keep user configuration or `--ignore-user-config` to force isolation. These flags are mutually exclusive and take precedence over the environment and the file. In the file, `"include_user_config": true` keeps user configuration for every backend, `false` forces isolation and disables auto-detection, and `["codex", "claude"]` enables it for the listed backends. Codex can still auto-detect a provider when omitted from the file's list. Kimi, Devin, MiniMax, Pi, OpenCode, and Antigravity always keep user configuration. Pi preserves `PI_CODING_AGENT_DIR` and `PI_CODING_AGENT_SESSION_DIR` and clears the session and model variables supplied by a parent Pi session. Antigravity clears parent-session variables (`ANTIGRAVITY_AGENT`, `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_TRAJECTORY_ID`, `ANTIGRAVITY_PROJECT_ID`, and `ANTIGRAVITY_SOURCE_METADATA`).
 
 When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`). The `[profiles.<name>]` table selected by top-level `profile` can override the top-level `model_provider` and `openai_base_url`. The runner keeps user configuration and adds a timeline notice if the effective provider differs from `openai`, `openai_base_url` is nonempty, or `[model_providers.openai]` overrides settings such as `base_url` or `env_key`. The runner still explicitly sets reasoning effort, service tier, and a concise reasoning summary.
 
@@ -259,7 +262,7 @@ agent-worker/
 │   ├── config.py            # Capabilities, executable lookup and configuration
 │   ├── runtime.py           # Processes, signals and pipes
 │   ├── reporting.py         # Progress, run records and report validation
-│   └── backends/            # Seven adapters, with one shared by Claude and Qoder
+│   └── backends/            # Eight adapters, with one shared by Claude and Qoder
 ├── tests/
 │   └── test_run_worker.py   # End-to-end unit tests
 ├── README.md

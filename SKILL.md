@@ -3,9 +3,9 @@ name: agent-worker
 description: >-
   Delegate repository implementation, debugging, plan/architecture critique, or
   independent cross-model code review to local coding agents (`codex`, `claude`,
-  `qoder`, `kimi`, `devin`, `minimax`, `pi`, `opencode`) from any host agent (Claude Code, Codex,
+  `qoder`, `kimi`, `devin`, `minimax`, `pi`, `opencode`, `agy`) from any host agent (Claude Code, Codex,
   Antigravity, Cursor, etc.). Use when the user asks to delegate to
-  Codex/Claude/Qoder/Kimi/Devin/MiniMax/Pi/OpenCode or when a task materially benefits from an
+  Codex/Claude/Qoder/Kimi/Devin/MiniMax/Pi/OpenCode/Antigravity or when a task materially benefits from an
   autonomous edit-verify loop, parallel read-only reviews, or a fresh
   second-opinion critique of a design plan or diff.
 ---
@@ -31,6 +31,7 @@ Delegate when an edit-test loop, independent investigation, or critique resolves
 | Qoder | `DeepSeek-Flash`, **high** | `DeepSeek-Flash`, **high** | Fast/cost-effective triage, cross-review, bounded edits |
 | MiniMax | mcode default, medium | mcode default, high | Frontend/UI design & polish |
 | Devin | `swe-2-1-high` | same | Heavy backend implementation & deep audits (no `-e`) |
+| Antigravity (`agy`) | `gemini-4-neon-high` | same | General coding, debugging & reviews (no `--fork`/`--ephemeral`) |
 | Kimi, Pi, OpenCode | local defaults | same | General/second-opinion (`OpenCode --review` uses `--agent plan`) |
 
 Check [backend options and session support](references/backends.md) for flags, isolation, and recovery. Run `--doctor [backend]` to inspect local config and CLI versions (zero model cost).
@@ -42,13 +43,13 @@ Set `runner` to `scripts/run_worker.py` under this skill and `repo` to the check
 **High-freedom, unbiased briefing:**
 - State the goal, verifiable raw facts (preserve raw field values/sources instead of pre-interpreting them), necessary **read-only access pointers** (log paths, SSH aliases, read-only endpoints/CLIs, time windows/IDs—never raw secrets), permission boundaries (point to `AGENTS.md` instead of pasting boilerplate), and acceptance criteria. Let the worker choose its own investigation path and design.
 - **Keep first-pass investigations, brainstorming, and independent reviews unbiased:** Do not leak host hypotheses, suspect file lists, or preferred solutions; allow the worker to challenge the host's interpretation of provided facts. When the user wants to bounce around or stress-test a specific idea, mark it explicitly as an open hypothesis to challenge and invite alternatives. For blind dual-checking ("you and worker both look"), launch the unbiased worker first, then investigate independently in host, and reconcile consensus vs. divergences afterward.
-- **Live access & user config:** Pass `--include-user-config` only when local MCPs/CLI configs are genuinely needed (note it can activate extra user hooks/rules). Ask live-investigation workers to run a cheap read-only probe on required endpoints first, report any missing access explicitly, and still finish what can be verified without it.
-- **Concise structured reports:** Ask workers to open with a brief decision summary (`Status: done / partial / blocked / needs-decision`, `Verified`, `Not verified`, `Remaining risks`) plus `path:line` evidence—distinguishing confirmed facts, inferences, and unknowns without dumping huge raw code blocks.
+- **Live access & user config:** Pass `--include-user-config` only when local MCPs/CLI configs are genuinely needed (note it can activate extra user hooks/rules). For live read-only checks, prefer read-only credentials or endpoints over relying on prompts alone, and ask workers to run a quick read-only probe first, report missing access explicitly, and still finish what can be verified without it.
+- **Clear, lightweight handback (no rigid template):** Ask workers to lead with the conclusion and key evidence (`path:line` or commands run), separating confirmed facts from inferences and unknowns without dumping large code blocks. For open discussions or brainstorming, skip report boilerplate altogether and let the worker think freely and challenge assumptions.
 - **Context continuity vs. independence:** When an existing worker already holds deep context and fits the task, prefer `--resume` to finish the fix; switch workers only on user request, capability mismatch, clear cost advantage, or when true fresh-context independence is needed.
 
 ```bash
 python3 "$runner" codex -C "$repo" <<'TASK'
-Fix old tags reappearing after the second save. Reproduce with pytest tests/test_tags.py -k save_twice. Preserve the legacy format. Report status, verified commands, and any unverified areas.
+Fix old tags reappearing after the second save. Reproduce with pytest tests/test_tags.py -k save_twice. Preserve the legacy format. Report what changed, commands run, and anything left unverified.
 TASK
 ```
 
@@ -59,7 +60,7 @@ Default instructions for **all** runs forbid unrequested `git commit`/`git push`
 For a high-risk branch with remaining uncertainty, run one fresh writable pass (preferably a different backend):
 
 ```bash
-python3 "$runner" claude -C "$repo" 'Review the branch against main for real regressions. Fix confirmed defects and add regression tests with minimal changes. Run affected checks and report status, commands, verified/unverified items, and unresolved questions. Skip style-only edits.'
+python3 "$runner" claude -C "$repo" 'Review the branch against main for real regressions. Fix confirmed defects and add regression tests with minimal changes. Run affected checks and report findings, commands run, and unresolved questions. Skip style-only edits.'
 ```
 
 Stop after one clean pass and inspect `git status --short` and `git diff HEAD`.
@@ -69,11 +70,11 @@ Stop after one clean pass and inspect `git status --short` and `git diff HEAD`.
 Use `--review` for read-only investigations, open discussions, plan critiques, and code reviews (`protection=prompt`, full tool/network access). Add `--strict-read-only` only when OS/tool isolation is required (Codex read-only offline sandbox; Pi read-only offline tools; rejects in-repo `-d`/`-o`). Codex native diff targets (`--base`, `--commit`, `--uncommitted`, no prompt) always enforce the read-only sandbox and external output paths.
 
 ```bash
-python3 "$runner" codex -C "$repo" --review 'Investigate SIT login_required between 00:47-01:17 on hz-mac-1 (build afb49d0, runs #228/#229). Use authorized read-only APIs, host logs, and repo source. Report confirmed findings, inferences, unknowns, and next checks.'
+python3 "$runner" codex -C "$repo" --review 'Investigate staging auth_timeout errors between 00:45-01:15 on staging-host-1 (build abc1234, runs #101/#102). Use authorized read-only APIs, host logs, and repo source. Separate confirmed findings, inferences, unknowns, and next checks.'
 python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 ```
 
-**`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; use `--ephemeral` for one-off runs (never with `--resume`/`--fork`).
+**`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; `--fork` is unsupported on Devin, MiniMax, and Antigravity; use `--ephemeral` for one-off runs where supported (never with `--resume`/`--fork`).
 
 ```bash
 python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the confirmed issue and rerun affected checks.'

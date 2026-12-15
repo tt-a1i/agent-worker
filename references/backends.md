@@ -12,6 +12,7 @@ Run `python3 "<skill-dir>/scripts/run_worker.py" --doctor [backend]` to check lo
 | MiniMax | mcode | yes | no | no | prompt |
 | Pi | pi | yes | yes | yes | tools (`--strict-read-only`) |
 | OpenCode | opencode | yes | yes | archive | prompt |
+| Antigravity | agy | yes | no | no | prompt |
 
 Ephemeral runs omit the reusable `sid` file. The runner rejects `--ephemeral` with `--resume` or `--fork`, and rejects `--review` with `--resume` or `--fork`. Note that `--resume` recomputes default `-m` and `-e` when omitted—pass them explicitly if you need to preserve a non-default model or effort (such as `-e high` or `-e persistent`). All runs—including custom `--review`—inject common safety guardrails (no unrequested commits/pushes, credential access, dependency installs, or in-repo report files). In PowerShell use `--resume (Get-Content "$d/sid")`.
 
@@ -23,7 +24,7 @@ Only Codex supports `--skip-git-repo-check` outside Git. Custom `--review` keeps
 
 ## Claude and Qoder
 
-Claude defaults to `opus` (`-e medium` normal, `-e high` review; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `DeepSeek-Flash` with `-e high` in both normal and review runs (fast/cost-effective for triage, cross-review, and bounded edits; also accepts `-m MiniMax-M4` or `-m Step-5`).
+Claude defaults to `opus` (e.g. `claude-opus-5-5`; `-e medium` normal, `-e high` review; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `DeepSeek-Flash` with `-e high` in both normal and review runs (fast/cost-effective for triage, cross-review, and bounded edits; also accepts `-m MiniMax-M4` or `-m Step-5`).
 
 ## Kimi and Devin
 
@@ -50,6 +51,12 @@ Resume and fork accept IDs or JSONL paths. A resume file must have a valid heade
 With OpenCode v2.4.6, omit `-m` and `-e` for local defaults. Set `-m provider/model#variant` or `-m provider/model -e <variant>`. Effort requires an explicit model without a suffix and accepts `low`, `medium`, `high`, `xhigh`, or `max`. Reasoning events are requested unless `--thinking off` is set.
 
 Review uses `--agent plan --auto`. The prompt cannot enforce read-only access. Resume and fork use `--agent build`. An unknown well-formed ID can create an empty session on resume and fail on fork. Forks save the new event-stream session ID. Ephemeral mode uses `--archived`, which hides the session from default lists but retains it.
+
+## Antigravity
+
+With Antigravity CLI (`agy`, verified v1.5.30), omit `-m` and `-e` to use `gemini-4-neon-high` for both normal and review runs. Passing `-e` (`none`, `low`, `medium`, `high`, `xhigh`, `max`) without `-m` switches to `--model gemini-4-neon --effort <level>` so it does not conflict with the `-high` slug suffix. When passing an explicit `-m`, omit `-e` if the slug already embeds an effort level (run `agy models` to inspect available slugs).
+
+Headless runs reuse cached credentials from a prior interactive `agy` login. The runner streams prompts over stdin via `--input-format stream-json --output-format stream-json --dangerously-skip-permissions --disable-slash-commands`, resumes via `--conversation <sid>`, and relies on prompt instructions for `--review` (do not pass `--mode plan`, which switches into implementation-plan approval). Fork, ephemeral mode, and config isolation are unsupported.
 
 ## Recovery and configuration
 

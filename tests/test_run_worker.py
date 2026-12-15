@@ -26,7 +26,7 @@ if str(ROOT) not in sys.path:
 
 from scripts import config as worker_config
 from scripts import reporting, run_worker, runtime
-from scripts.backends import codex, devin, kimi, minimax, opencode
+from scripts.backends import agy, codex, devin, kimi, minimax, opencode
 
 MOCK_HEADER = """#!/usr/bin/env python3
 import json, os, signal, sqlite3, subprocess, sys, time
@@ -1664,7 +1664,7 @@ class WorkerTests(unittest.TestCase):
             if "--session" not in opts:
                 assert opts[6:] == ["--agent", "plan"], opts
                 assert "只读审查" in prompt and "禁止写入计划文件" in prompt
-                assert "禁止通过 shell" in prompt and "git commit" not in prompt
+                assert "禁止通过 shell" in prompt and "git commit" in prompt
                 sid, answer = "ses_review", "Found a defect."
             else:
                 assert opts[6:8] == ["--session", "ses_review"], opts
@@ -1893,6 +1893,183 @@ class WorkerTests(unittest.TestCase):
                 else:
                     self.assertIn("请安装 OpenCode CLI", proc.stdout)
                     self.assertIn("AGENT_WORKER_OPENCODE_BIN", proc.stdout)
+
+    # ------------------------------------------------------------------ agy
+
+    def test_agy_streams_progress_tools_and_saves_only_final_result(self):
+        argv_file = self.path("agy-argv.json")
+        stdin_file = self.path("agy-stdin.jsonl")
+        report = self.path("agy-report.md")
+        mock = self.write_mock("agy", """
+            raw_in = sys.stdin.buffer.read().decode("utf-8")
+            with open(os.environ["MOCK_STDIN_COPY"], "w", encoding="utf-8") as fh:
+                fh.write(raw_in)
+            cid = "agy-conv-1"
+            events = [
+                {"event": "init", "conversation_id": cid, "init": {"cwd": os.getcwd(), "permission_mode": "always-proceed"}},
+                {"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 0, "state": "DONE", "step_type": "user_input"}},
+                {"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "先看"}},
+                {"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "核心代码。"}},
+                {"event": "step_update", "step_update": {
+                    "conversation_id": cid, "step_index": 2, "state": "ACTIVE", "step_type": "tool",
+                    "tool_name": "replace_file_content",
+                    "tool_info": {"name": "replace_file_content", "parameters": {"TargetFile": os.path.join(os.getcwd(), "src", "app.py")}},
+                }},
+                {"event": "step_update", "step_update": {
+                    "conversation_id": cid, "step_index": 2, "state": "DONE", "step_type": "tool",
+                    "tool_name": "replace_file_content",
+                    "tool_info": {"name": "replace_file_content", "parameters": {"TargetFile": os.path.join(os.getcwd(), "src", "app.py")}, "output": "ok"},
+                }},
+                {"event": "step_update", "step_update": {
+                    "conversation_id": cid, "step_index": 3, "state": "ACTIVE", "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "pytest -q"}},
+                }},
+                {"event": "step_update", "step_update": {
+                    "conversation_id": cid, "step_index": 3, "state": "DONE", "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "pytest -q"}, "output": "Command exited with code 1."},
+                }},
+                {"event": "step_update", "step_update": {
+                    "conversation_id": cid, "step_index": 4, "state": "DONE", "step_type": "tool",
+                    "tool_name": "invoke_subagent",
+                    "tool_info": {"name": "invoke_subagent", "parameters": {"Role": "Test Verifier"}},
+                    "subagent_info": {"subagents": [{"type_name": "research", "role": "Test Verifier"}]},
+                }},
+                {"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 5, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Final "}},
+                {"event": "step_update", "step_update": {"conversation_id": cid, "step_index": 5, "state": "DONE", "step_type": "agent_response", "text_delta": "AGY report\\n"}},
+                {"event": "result", "result": {"conversation_id": cid, "status": "SUCCESS", "response": "Final AGY report\\n", "num_turns": 1}},
+            ]
+            for ev in events:
+                print(json.dumps(ev, ensure_ascii=False), flush=True)
+        """)
+        proc, outdir = self.run_cli(
+            "agy", mock, "-o", str(report), prompt="修复 src/app.py 并验证",
+            env_extra={"MOCK_ARGV": str(argv_file), "MOCK_STDIN_COPY": str(stdin_file)},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for fragment in (
+            "[start] agy gemini-4-neon-high", "[note] 先看核心代码。",
+            "[edit] src/app.py", "[test] running", "test failed (exit=1)",
+            "[agent] Test Verifier", "steps=3",
+        ):
+            self.assertIn(fragment, proc.stdout)
+        self.assertNotIn("Final AGY report", proc.stdout)
+        self.assertEqual(report.read_text(encoding="utf-8"), "Final AGY report\n")
+        self.assertEqual(self.read(outdir, "sid").strip(), "agy-conv-1")
+        argv = json.loads(argv_file.read_text(encoding="utf-8"))
+        self.assertEqual(argv[:6], [
+            "--input-format", "stream-json", "--output-format", "stream-json",
+            "--dangerously-skip-permissions", "--disable-slash-commands",
+        ])
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-high")
+        self.assertNotIn("--effort", argv)
+        self.assertNotIn("--mode", argv)
+        payload = json.loads(stdin_file.read_text(encoding="utf-8").strip())
+        self.assertEqual(payload["event"], "user")
+        self.assertIn("修复 src/app.py 并验证", payload["message"]["content"])
+
+    def test_agy_model_effort_review_and_resume_options(self):
+        mock = self.write_mock("agy", """
+            sys.stdin.read()
+            print(json.dumps({"event": "result", "result": {"conversation_id": "agy-c2", "status": "SUCCESS", "response": "ok"}}), flush=True)
+        """)
+        for flags, expected_start, expected_model, expected_effort, expected_conv in (
+            ((), "[start] agy gemini-4-neon-high", "gemini-4-neon-high", None, None),
+            (("--review",), "[start] agy gemini-4-neon-high mode=review protection=prompt", "gemini-4-neon-high", None, None),
+            (("-e", "medium"), "[start] agy gemini-4-neon (medium)", "gemini-4-neon", "medium", None),
+            (("-m", "gemini-4-carbon-medium"), "[start] agy gemini-4-carbon-medium", "gemini-4-carbon-medium", None, None),
+            (("-m", "gemini-4-carbon", "-e", "high"), "[start] agy gemini-4-carbon (high)", "gemini-4-carbon", "high", None),
+            (("--resume", "agy-prev"), "[start] agy gemini-4-neon-high mode=resume", "gemini-4-neon-high", None, "agy-prev"),
+        ):
+            with self.subTest(flags=flags):
+                argv_file = self.path("agy-opt-argv.json")
+                proc, _ = self.run_cli("agy", mock, *flags, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(expected_start, proc.stdout)
+                argv = json.loads(argv_file.read_text(encoding="utf-8"))
+                self.assertEqual(argv[argv.index("--model") + 1], expected_model)
+                if expected_effort is None:
+                    self.assertNotIn("--effort", argv)
+                else:
+                    self.assertEqual(argv[argv.index("--effort") + 1], expected_effort)
+                if expected_conv is None:
+                    self.assertNotIn("--conversation", argv)
+                else:
+                    self.assertEqual(argv[argv.index("--conversation") + 1], expected_conv)
+                self.assertNotIn("--mode", argv)
+
+    def test_agy_rejects_invalid_options_before_launch(self):
+        mock = self.write_mock("agy", "raise AssertionError('must not launch')")
+        for flags, detail in (
+            (["--fork", "agy-1"], "does not support --fork"),
+            (["--ephemeral"], "does not support --ephemeral"),
+            (["--ignore-user-config"], "does not support --ignore-user-config"),
+            (["-e", "ultra"], "agy backend --effort must be one of"),
+            (["--strict-read-only", "--review"], "prompt-only"),
+        ):
+            with self.subTest(flags=flags):
+                proc = self.run_argv("agy", mock, [*flags, "go"])
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(detail, proc.stderr)
+
+    def test_agy_structured_errors_and_missing_report_fail(self):
+        mock = self.write_mock("agy", """
+            sys.stdin.read()
+            for ev in json.loads(os.environ["MOCK_EVENTS"]):
+                print(json.dumps(ev), flush=True)
+        """)
+        for label, events, expected_detail, expected_kind, expected_next in (
+            ("error-status", [
+                {"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "", "error": "authentication required"}},
+            ], "authentication required", "backend_error", "check provider authentication"),
+            ("missing-result", [
+                {"event": "init", "conversation_id": "agy-c3"},
+                {"event": "step_update", "step_update": {"conversation_id": "agy-c3", "step_index": 1, "state": "DONE", "step_type": "agent_response", "text_delta": "halfway text"}},
+            ], "未返回可信的非空最终报告", "missing_report", None),
+        ):
+            with self.subTest(label=label):
+                proc, outdir = self.run_cli("agy", mock, prompt="go", env_extra={"MOCK_EVENTS": json.dumps(events)})
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                self.assertIn(expected_detail, self.read(outdir, "failure.md"))
+                info = json.loads(self.read(outdir, "result.json"))
+                self.assertEqual(info["failure_kind"], expected_kind)
+                if expected_next:
+                    self.assertIn(expected_next, proc.stdout)
+
+    def test_agy_doctor_probes_version_and_strips_nested_env(self):
+        mock = self.write_mock("agy", """
+            assert sys.argv[1:] == ["--version"], sys.argv
+            for key in ("ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_TRAJECTORY_ID",
+                        "ANTIGRAVITY_PROJECT_ID", "ANTIGRAVITY_SOURCE_METADATA"):
+                assert key not in os.environ, key
+            assert os.environ["ANTIGRAVITY_APP_DATA_DIR"] == "/tmp/agy-data"
+            print("1.5.30")
+        """)
+        for binary in (mock, self.path("missing-agy")):
+            with self.subTest(binary=binary):
+                proc = self.run_argv("agy", binary, ["--doctor"], env_extra={
+                    "ANTIGRAVITY_AGENT": "1",
+                    "ANTIGRAVITY_CONVERSATION_ID": "parent-conv",
+                    "ANTIGRAVITY_TRAJECTORY_ID": "parent-traj",
+                    "ANTIGRAVITY_PROJECT_ID": "parent-proj",
+                    "ANTIGRAVITY_SOURCE_METADATA": "{}",
+                    "ANTIGRAVITY_APP_DATA_DIR": "/tmp/agy-data",
+                })
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("Antigravity · 已启用 · include_user_config: 保留", proc.stdout)
+                self.assertIn("ANTIGRAVITY_AGENT", proc.stdout)
+                self.assertNotIn("parent-conv", proc.stdout)
+                if binary == mock:
+                    self.assertIn("· 1.5.30", proc.stdout)
+                else:
+                    self.assertIn("请安装 Antigravity CLI", proc.stdout)
+                    self.assertIn("AGENT_WORKER_AGY_BIN", proc.stdout)
+
+    def test_agy_helpers_extract_paths_and_exit_codes(self):
+        self.assertEqual(agy._agy_edit_paths({"TargetFile": "a.py", "path": "b.py"}), ["a.py", "b.py"])
+        self.assertEqual(agy._agy_test_exit({"output": "Command exited with code 2.\n"}), 2)
+        self.assertIsNone(agy._agy_test_exit({"output": "all good"}))
 
     # ------------------------------------------------------------------ minimax
 
@@ -2635,6 +2812,8 @@ class WorkerTests(unittest.TestCase):
                 {"type": "message_end", "message": {"role": "assistant", "stopReason": "stop", "content": answer}}]),
             ("opencode", "prompt", "step_finish", [
                 {"type": "text", "part": {"text": answer}}, {"type": "step_finish", "part": {"reason": "stop"}}]),
+            ("agy", "prompt", "result", [
+                {"event": "result", "result": {"status": "SUCCESS", "response": answer}}]),
             ("devin", "prompt", "stdout", []),
         ):
             stream = "\n".join(map(json.dumps, events)) if events else answer
@@ -2675,7 +2854,7 @@ class WorkerTests(unittest.TestCase):
         cases = [("codex", ["--strict-read-only"], "requires --review")]
         for flag in ("--base", "--commit"):
             cases.extend(("codex", [flag, value], "non-empty") for value in ("", " \t"))
-        for backend in ("claude", "qoder", "kimi", "devin", "minimax", "opencode", "pi"):
+        for backend in ("claude", "qoder", "kimi", "devin", "minimax", "opencode", "pi", "agy"):
             cases.append((backend, ["--skip-git-repo-check"], "--skip-git-repo-check"))
             if backend != "pi":
                 cases.append((backend, ["--strict-read-only", "--review"], "prompt-only"))

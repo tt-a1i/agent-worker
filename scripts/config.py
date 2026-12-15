@@ -37,6 +37,7 @@ BACKEND_SPECS = {
     "minimax": BackendSpec("MiniMax", "mcode", supports_fork=False, supports_ephemeral=False),
     "pi": BackendSpec("Pi", "pi", "tools"),
     "opencode": BackendSpec("OpenCode", "opencode"),
+    "agy": BackendSpec("Antigravity", "agy", supports_fork=False, supports_ephemeral=False),
 }
 BACKENDS = tuple(BACKEND_SPECS)
 ISOLATED_BACKENDS = tuple(name for name, spec in BACKEND_SPECS.items() if spec.supports_isolation)
@@ -46,6 +47,13 @@ NESTED_HOST_ENV = {
     "claude": ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"),
     "pi": ("PI_SESSION_ID", "PI_SESSION_FILE", "PI_PROVIDER", "PI_MODEL", "PI_REASONING_LEVEL"),
     "opencode": ("OPENCODE", "OPENCODE_SESSION_ID"),
+    "agy": (
+        "ANTIGRAVITY_AGENT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_TRAJECTORY_ID",
+        "ANTIGRAVITY_PROJECT_ID",
+        "ANTIGRAVITY_SOURCE_METADATA",
+    ),
 }
 WINDOWS = os.name == "nt"
 FALLBACK_BINS = {
@@ -63,6 +71,7 @@ FALLBACK_BINS = {
         "/opt/homebrew/bin/opencode", "/usr/local/bin/opencode", "~/.opencode/bin/opencode",
         "~/.local/bin/opencode", "~/.bun/bin/opencode", "~/.npm-global/bin/opencode",
     ],
+    "agy": ["~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
 }
 if WINDOWS:
     for backend, candidates in FALLBACK_BINS.items():
@@ -91,6 +100,7 @@ if WINDOWS:
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 OPENCODE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 CODEX_PROVIDER_STRINGS = ("base_url", "env_key", "env_key_instructions", "experimental_bearer_token", "wire_api")
 CODEX_PROVIDER_TABLES = ("http_headers", "env_http_headers", "query_params", "auth", "aws")
 CODEX_PROVIDER_FLAGS = ("requires_openai_auth", "supports_websockets")
@@ -208,6 +218,12 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
         return args.model or "swe-2-1-high", ""
     if backend == "minimax":
         return args.model or "", args.effort or ("high" if is_review else "medium")
+    if backend == "agy":
+        if args.model:
+            return args.model, args.effort or ""
+        if args.effort:
+            return "gemini-4-neon", args.effort
+        return "gemini-4-neon-high", ""
     if backend in ("pi", "opencode"):
         return args.model or "", args.effort or ""
     return args.model or "", ""
