@@ -40,7 +40,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 Each event uses one line with an ASCII tag. Notes follow the prompt language. The full report is saved in `out.md`.
 
 ```text
-[start] qoder DeepSeek-Flash (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
+[start] qoder DeepSeek-Flash (high) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
 00:02 [note] I will fix mul and add a test for zero.
 00:04 [edit] src/math_ops.py
 00:05 [edit] tests/test_math.py
@@ -100,7 +100,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | --- | --- | --- |
 | `codex` | Codex built-in default when `-m` is omitted (currently flagship `gpt-6.3-astra`, `-e medium`) | `-e high` (pass `-m gpt-6.2-sol` when 500K context, lower quota, or `ultrafast` is preferred; reserve `-e ultra`/`-e persistent` for explicit requests) |
 | `claude` | `opus` (`-e medium`) | `opus` (`-e high`) |
-| `qoder` | `DeepSeek-Flash` (`-e medium`) | `DeepSeek-Flash` (`-e high`; also accepts `-m MiniMax-M4` / `-m Step-5`) |
+| `qoder` | `DeepSeek-Flash` (`-e high` default) | `DeepSeek-Flash` (`-e high`; also accepts `-m MiniMax-M4` / `-m Step-5`) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
 | `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and the runner retries eligible SQLite startup locks once) |
@@ -144,19 +144,19 @@ EOF
 
 After single-branch implementation, hand the branch to a different backend using its standard model at `-e medium` (save flagship models and `-e high` for architecture, high-risk, or pre-release changes) in normal writable mode. Ask it to keep diffs minimal, focus on real correctness, security, regression, missing-test, and repository-check issues, fix confirmed bugs in place, and run one affected check pass on the default toolchain (leaving multi-version/OS matrices to CI), while skipping low-probability theoretical edge cases, unrelated refactors, and style nits. Have it report requirement or architecture ambiguities and large out-of-scope changes; pass the review directly when there are no findings. Stop after **one pass by default** once checks pass and the diff looks clean instead of bouncing across multi-round review/fix loops.
 
-### Read-only review
+### Read-only investigation and review
 
-Use `--review` for parallel reviews, plan critique, or a final read-only review. Custom reviews require a prompt. The runner appends instructions against changing files, snapshots, and temporary artifacts. The startup summary shows the protection level.
+Use `--review` for read-only live investigations, open discussions, parallel reviews, plan critique, or pre-release audits. Custom reviews require a prompt; the runner preserves common safety guardrails (no unrequested commits, credential access, dependency installs, or in-repo reports) and appends read-only boundaries for both repository files and live external systems. **Custom `--review` keeps normal tool/network access by default** (`protection=prompt`) so workers can inspect live logs or read-only APIs; add `--strict-read-only` when OS/tool-level isolation is required. The startup summary prints the active protection level:
 
-| Level | Backends | Protection |
+| Level | Trigger & backends | Protection |
 | --- | --- | --- |
-| `sandbox` | Codex | Both custom and native diff reviews use `--sandbox read-only -c approval_policy=never` |
-| `tools` | Pi | Only `read`, `grep`, `find`, and `ls` are available. Extensions and MCP are disabled. Choose a model that works without extensions |
-| `prompt` | Claude, Qoder, Kimi, Devin, MiniMax, OpenCode | Relies on instructions or agent settings. File writes remain possible |
+| `prompt` | Custom `--review` on all backends (without `--strict-read-only`) | Full tool/network access; relies on prompt rules (plus `--agent plan` on OpenCode); file writes remain technically possible |
+| `sandbox` | Codex with `--strict-read-only`, or Codex native diff targets (`--base`/`--commit`/`--uncommitted`) | Runs under `--sandbox read-only -c approval_policy=never` with external output path enforcement |
+| `tools` | Pi with `--strict-read-only` | Exposes only `read`, `grep`, `find`, and `ls` offline with extensions/MCP disabled, startup-write preflight checks, and external output enforcement |
 
-Use `--strict-read-only` with `--review` or a Codex diff target (`--base`, `--commit`, `--uncommitted`). Strict mode accepts only Codex and Pi. It requires the output directory and report outside the checkout, rejects links into it, and rejects output files with multiple hard links. Choose Codex for filesystem-level enforcement. Native diff targets take no prompt. Empty or whitespace-only values for `--base` and `--commit` are invalid.
+Strict mode (`--strict-read-only`) accepts only Codex and Pi alongside `--review` or a Codex diff target (`--base`, `--commit`, `--uncommitted`). It requires the output directory and report outside the checkout, rejects links into it, and rejects output files with multiple hard links (Codex native diff targets also enforce external output checks and the read-only sandbox automatically). Native diff targets take no prompt. Empty or whitespace-only values for `--base` and `--commit` are invalid.
 
-Pi reviews skip startup package installs. The runner stops before launching Pi if it would migrate `.pi/commands`, create a settings lock next to `.pi/settings.json` in the checkout, or use an agent configuration directory inside the checkout. If the session directory is inside the checkout, use `--ephemeral` for a one-off review or configure external session storage to keep the review resumable.
+Pi strict reviews skip startup package installs and stop before launching if Pi would migrate `.pi/commands`, create a settings lock next to `.pi/settings.json` in the checkout, or use an agent configuration/session directory inside the checkout (use `--ephemeral` or external session storage).
 
 OpenCode reviews use `--agent plan` and a prompt that forbids writing plan files or modifying files via shell commands or other tools. They retain user configuration and use `--auto` to approve permissions that are not explicitly denied; the prompt does not guarantee read-only behavior. Use an OS sandbox for filesystem-level read-only enforcement.
 

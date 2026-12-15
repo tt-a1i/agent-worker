@@ -35,7 +35,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     ])
     if ctx.auto_provider or a.thinking != "off":
         cmd.extend(["-c", "model_reasoning_summary=concise"])
-    if not ctx.is_review:
+    if not ctx.fixed_review_target:
         cmd.extend(["-c", f"developer_instructions={worker_instructions(ctx)}"])
 
     if a.resume is not None:

@@ -14,76 +14,69 @@ description: >-
 
 ## Operating Rules
 
-1. Omit `--timeout` by default. Set it only for an explicit hard deadline.
-2. Give each worker its own native background call. Never detach or poll with shell loops. Run sequentially in the foreground if needed.
-3. Allow one writer per checkout. Queue edits until the previous writer has stopped.
-4. Do not pass `--review` or `--strict-read-only` by default. For open-ended research, brainstorming, investigations, triage, and plan/code reviews, run normally (with `-e high` when deeper reasoning helps) and state the read-only boundary in the prompt (e.g., do not edit repo files; read-only queries only on live systems). Reserve `--review --strict-read-only` only for rare cases that explicitly require OS/tool-level write isolation.
-5. On exit 0 read the report at the printed path. On failure read `failure.md` first if present. Treat any report as partial.
-6. Inspect the diff and verification evidence before reporting completion.
+1. **No premature timeouts or polling:** Omit `--timeout` by default (set only for an explicit user deadline). Run each worker in its own native background call; never use shell polling loops, timers (`schedule`), short host notification timeouts (3–8 min), or frequent `manage_task(status)` checks. Report only observable milestones—never guess remaining time or claim a run is "wrapping up."
+2. **One writer per checkout (host included):** Never launch a second writer while another may still be active. Treat `0 steps`, silence, missing `sid`, or a single platform error as **unknown state**, not "no edits made"—confirm exit and inspect `git status --short` before switching writers.
+3. **Standard read-only vs. strict isolation:** Use `--review` for read-only investigations, open discussions, and plan/code reviews. Custom `--review` keeps full tool/network access (`protection=prompt`) while auto-applying review effort (`high`), common safety guardrails (no commits, credentials, or unrequested installs), and read-only repo/live-system rules. Add `--strict-read-only` only when OS/tool-level isolation is explicitly needed (Codex read-only offline sandbox; Pi read-only tools offline; other backends reject it).
+4. **Verify startup parameters:** Omit `-m` unless you have confirmed the exact model ID via `--doctor`, `<cli> models`, or the user. Immediately check the printed `[start]` line (`model`, `effort`, `tier`, `mode`, `protection`) against explicit user requests (e.g., `-e persistent`) before waiting.
+5. **Verify completion beyond exit code:** On exit `0`, read the printed report (`out.md`); on failure, read `failure.md` first. Never equate `exit 0` with business completion—check `git diff`, test evidence, and whether the worker stopped for a decision. Preserve the worker's caveats and uncertainty bounds when summarizing to the user; never inflate a plausible code path into a "100% confirmed root cause."
 
 ## Choose a worker
 
-Delegate when an edit-test loop, independent review or plan critique will resolve uncertainty. Make straightforward edits directly when allowed. Prefer a different CLI from the host, respect `allowed_backends`, and use the user's language for the prompt and final report. Ask before using unrequested expensive settings.
+Delegate when an edit-test loop, independent investigation, or critique resolves uncertainty. Make trivial edits directly in host. Follow priority: **explicit user request → backend availability → task capability & existing context → cost → heterogeneity**. Ask before unrequested expensive settings (`-e ultra`/`-e persistent`, MiniMax `-e xhigh`, long `opus` loops, or accelerated `--tier`).
 
-| Backend | Default run | Deeper review / triage |
-|---|---|---|
-| Codex | CLI default, medium | add `-e high` |
-| Claude | opus, medium | add `-e high` |
-| Qoder | DeepSeek-Flash, medium | add `-e high` |
-| MiniMax | mcode default, medium | add `-e high` |
-| Devin | swe-2-1-high | same |
-| Kimi, Pi, OpenCode | local defaults | same |
+| Backend | Normal run | `--review` | Typical role |
+|---|---|---|---|
+| Codex | CLI default, medium | CLI default, high | Flagship architecture, complex fixes, high-stakes audits |
+| Claude | `opus`, medium | `opus`, high | Flagship implementation & deep reviews |
+| Qoder | `DeepSeek-Flash`, **high** | `DeepSeek-Flash`, **high** | Fast/cost-effective triage, cross-review, bounded edits |
+| MiniMax | mcode default, medium | mcode default, high | Frontend/UI design & polish |
+| Devin | `swe-2-1-high` | same | Heavy backend implementation & deep audits (no `-e`) |
+| Kimi, Pi, OpenCode | local defaults | same | General/second-opinion (`OpenCode --review` uses `--agent plan`) |
 
-Use `-m` for a model override. Check [backend options and session support](references/backends.md) before overriding effort, isolation, tiers or storage, or troubleshooting Windows shims. Run `--doctor [backend]` to check local configuration and CLI versions without a model call.
+Check [backend options and session support](references/backends.md) for flags, isolation, and recovery. Run `--doctor [backend]` to inspect local config and CLI versions (zero model cost).
 
-## Execute
+## Execute & Briefing Principles
 
-Set `runner` to the absolute path of `scripts/run_worker.py` under this skill and `repo` to the checkout.
+Set `runner` to `scripts/run_worker.py` under this skill and `repo` to the checkout. Omit `-d` by default (`run_worker.py` creates a temp run dir and prints `dir=...`; only pass `-d` when archiving across `/compact`).
 
-**High-freedom briefing & capability parity:**
-- State the goal, objective facts/evidence, hard boundaries (point to `AGENTS.md` instead of pasting boilerplate), and expected verification—then let the worker choose how to investigate or implement.
-- Give the worker firsthand access parity: when live logs, read-only APIs, DB queries, or SSH hosts help, share the **access pointers** (log paths, SSH aliases, read-only endpoints/CLIs, time windows/IDs—never raw secrets) and pass `--include-user-config` if local MCPs or CLI configs are needed.
-- For open-ended research, brainstorming, problem investigation, or independent second-opinion reviews, keep the first pass **unbiased and fact-first**: share context, goals, and objective facts without steering the worker toward the host's own hypotheses, suspect file lists, or preferred solution. If the user explicitly wants to bounce around or stress-test a specific idea, present it clearly as an open hypothesis to challenge and invite alternative directions. Compare independent conclusions afterward and probe divergences in a follow-up pass.
-- Preserve context continuity: when a strong worker has already diagnosed a complex issue, prefer `--resume` on that same session rather than handing implementation down to a weaker backend.
+**High-freedom, unbiased briefing:**
+- State the goal, verifiable raw facts (preserve raw field values/sources instead of pre-interpreting them), necessary **read-only access pointers** (log paths, SSH aliases, read-only endpoints/CLIs, time windows/IDs—never raw secrets), permission boundaries (point to `AGENTS.md` instead of pasting boilerplate), and acceptance criteria. Let the worker choose its own investigation path and design.
+- **Keep first-pass investigations, brainstorming, and independent reviews unbiased:** Do not leak host hypotheses, suspect file lists, or preferred solutions; allow the worker to challenge the host's interpretation of provided facts. When the user wants to bounce around or stress-test a specific idea, mark it explicitly as an open hypothesis to challenge and invite alternatives. For blind dual-checking ("you and worker both look"), launch the unbiased worker first, then investigate independently in host, and reconcile consensus vs. divergences afterward.
+- **Live access & user config:** Pass `--include-user-config` only when local MCPs/CLI configs are genuinely needed (note it can activate extra user hooks/rules). Ask live-investigation workers to run a cheap read-only probe on required endpoints first, report any missing access explicitly, and still finish what can be verified without it.
+- **Concise structured reports:** Ask workers to open with a brief decision summary (`Status: done / partial / blocked / needs-decision`, `Verified`, `Not verified`, `Remaining risks`) plus `path:line` evidence—distinguishing confirmed facts, inferences, and unknowns without dumping huge raw code blocks.
+- **Context continuity vs. independence:** When an existing worker already holds deep context and fits the task, prefer `--resume` to finish the fix; switch workers only on user request, capability mismatch, clear cost advantage, or when true fresh-context independence is needed.
 
 ```bash
 python3 "$runner" codex -C "$repo" <<'TASK'
-Fix old tags reappearing after the second save. Reproduce with pytest tests/test_tags.py -k save_twice. Preserve the legacy format. Report the commands and results.
+Fix old tags reappearing after the second save. Reproduce with pytest tests/test_tags.py -k save_twice. Preserve the legacy format. Report status, verified commands, and any unverified areas.
 TASK
 ```
 
-```powershell
-py -3 $runner codex -C $repo 'Fix old tags reappearing after saving twice. Preserve the legacy format and report verification.'
-```
-
-Write mode permits edits. The default prompt asks workers to avoid commits, pushes, credential access, unrequested installs and in-repo reports unless explicitly authorized. Use a sandbox for enforced limits.
-
-Startup prints the run directory. Omit `-d` for a fresh temp directory or choose a new external directory per run. `-o` overrides `out.md`. Single-line `[hb]` updates back off from 40 to 80 to 120 seconds during silence and reset on progress. Silence alone does not imply a hang. After a host timeout, check whether the worker is still running before starting another.
+Default instructions for **all** runs forbid unrequested `git commit`/`git push`, credential reads/edits, unrequested dependency installs, and in-repo report files. Heartbeat `[hb]` lines back off from 40s → 80s → 120s during silence and reset on progress.
 
 ## Review-and-Fix
 
-For one branch with remaining risk, run one fresh writable pass, preferably with a different backend.
+For a high-risk branch with remaining uncertainty, run one fresh writable pass (preferably a different backend):
 
 ```bash
-python3 "$runner" claude -C "$repo" 'Review the branch against main for regressions. Fix confirmed defects and add missing regression tests with minimal changes. Run affected checks and report commands, results and unresolved questions. Skip style-only edits.'
+python3 "$runner" claude -C "$repo" 'Review the branch against main for real regressions. Fix confirmed defects and add regression tests with minimal changes. Run affected checks and report status, commands, verified/unverified items, and unresolved questions. Skip style-only edits.'
 ```
 
-Stop after a clean pass. Check `git status --short`, `git diff HEAD` and untracked files, or `git diff <base>..HEAD` for committed changes. Rerun affected checks if evidence is missing or you edit further.
+Stop after one clean pass and inspect `git status --short` and `git diff HEAD`.
 
-## Read-only Tasks & Resume/Fork
+## Read-only `--review` & `--resume` / `--fork`
 
-For open-ended research, brainstorming, investigations, plan critique, or code reviews, run normally without `--review` (add `-e high` when needed) and state the read-only constraint directly in the prompt—workers keep full read/network/CLI access and respect the no-edit boundary cleanly. Keep `-d` and `-o` outside the checkout.
+Use `--review` for read-only investigations, open discussions, plan critiques, and code reviews (`protection=prompt`, full tool/network access). Add `--strict-read-only` only when OS/tool isolation is required (Codex read-only offline sandbox; Pi read-only offline tools; rejects in-repo `-d`/`-o`). Codex native diff targets (`--base`, `--commit`, `--uncommitted`, no prompt) always enforce the read-only sandbox and external output paths.
 
 ```bash
-python3 "$runner" codex -C "$repo" -e high 'Read-only investigation: do not modify repo files and only run read-only queries on live systems. Investigate why login_required triggered at 00:47 (logs on hz-mac-1: /var/log/browser-worker.log).'
+python3 "$runner" codex -C "$repo" --review 'Investigate SIT login_required between 00:47-01:17 on hz-mac-1 (build afb49d0, runs #228/#229). Use authorized read-only APIs, host logs, and repo source. Report confirmed findings, inferences, unknowns, and next checks.'
+python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 ```
 
-Continue a short session on the same backend and checkout with `--resume` (or `--fork`, except on Devin and MiniMax) only when the previous run directory `$d` contains a confirmed `sid`. For a one-shot run without saving a session, use `--ephemeral` where supported (never with `--resume` or `--fork`).
+**`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; use `--ephemeral` for one-off runs (never with `--resume`/`--fork`).
 
 ```bash
-python3 "$runner" codex -C "$repo" --resume "$(cat "$d/sid")" 'Now fix the confirmed issue and rerun affected checks.'
+python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the confirmed issue and rerun affected checks.'
 ```
 
-*Optional strict isolation:* only if a task explicitly requires OS/tool-level write blocking or Codex native diff targets (`--base`/`--commit`/`--uncommitted` with no prompt), pass `--review --strict-read-only` (Codex uses a read-only, network-restricted sandbox; Pi strips shell/MCP/network tools; incompatible with `--resume`/`--fork`).
-
-After a long run or timeout, inspect the checkout and last output, then start a fresh session with a concise handoff and omit `--timeout`. Check `result.json` for status and session confirmation. Consult `stderr.log` and `events.jsonl` only as needed. See [recovery and configuration](references/backends.md#recovery-and-configuration) before retrying.
+After a long run or timeout, inspect the checkout, `result.json`, and `failure.md` first, then start a fresh session with a concise handoff and omit `--timeout`. See [recovery and configuration](references/backends.md#recovery-and-configuration) before retrying.

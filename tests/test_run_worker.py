@@ -379,6 +379,9 @@ class WorkerTests(unittest.TestCase):
                 self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
                 self.assertEqual(argv[-len(target):], list(target))
                 self.assertNotIn("-", argv)
+        bare_in_repo, _ = self.run_cli("codex", mock, "--base", "main", outdir=self.repo / "bare-native-out")
+        self.assertEqual(bare_in_repo.returncode, 2, bare_in_repo.stderr)
+        self.assertIn("outside the checkout", bare_in_repo.stderr)
 
     def test_codex_custom_review_decouples_full_access_from_strict_sandbox(self):
         argv_file = self.dir / "codex-review-prompt-argv.json"
@@ -497,9 +500,9 @@ class WorkerTests(unittest.TestCase):
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 for text in ("please review", review_hint_en, "Do not create, modify, or delete", "snapshots, or temporary artifacts"):
                     self.assertIn(text, prompt)
-                self.assertNotIn(write_boundary_en, prompt + " ".join(argv))
+                self.assertIn(write_boundary_en, prompt + " ".join(argv))
                 self.assertNotIn(write_boundary_zh, prompt + " ".join(argv))
-                if backend in ("claude", "qoder", "minimax"):
+                if backend in ("codex", "claude", "qoder", "minimax"):
                     self.assertNotIn(progress_hint_en, prompt)
                     self.assertEqual(sum(arg.count(progress_hint_en) for arg in argv), 1)
                 if backend == "kimi":
@@ -568,12 +571,13 @@ class WorkerTests(unittest.TestCase):
             combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
             self.assertIn("不要执行 git commit 或 git push", combined)
             self.assertNotIn("do not run git commit or git push", combined)
-            # Chinese read-only review gets Chinese review notice and no write boundaries.
+            # Chinese read-only review gets Chinese review notice and common safety guardrails.
             proc, _ = self.run_cli(backend, mock, "--review", prompt="请审查这个改动", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
             self.assertIn("这是只读审查。", combined)
-            self.assertNotIn("不要执行 git commit 或 git push", combined)
+            self.assertIn("不要执行 git commit 或 git push", combined)
+            self.assertNotIn("do not run git commit or git push", combined)
 
     def test_nested_host_env_filtered_for_tasks_and_version_probes(self):
         markers = {
@@ -1024,10 +1028,10 @@ class WorkerTests(unittest.TestCase):
         """)
         proc, _ = self.run_cli("qoder", mock, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("[start] qoder DeepSeek-Flash (medium)", proc.stdout)
+        self.assertIn("[start] qoder DeepSeek-Flash (high)", proc.stdout)
         argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[argv.index("-m") + 1], "DeepSeek-Flash")
-        self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
+        self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "high")
 
     def test_devin_default_model_is_swe_2_1_high(self):
         argv_file = self.dir / "devin-default-argv.json"

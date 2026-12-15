@@ -40,7 +40,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 每个事件占一行，使用 ASCII 标签，说明保留任务语言。完整报告单独写入 `out.md`。
 
 ```text
-[start] qoder DeepSeek-Flash (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
+[start] qoder DeepSeek-Flash (high) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
 00:02 [note] 我会修正乘法并补充零值测试。
 00:04 [edit] src/math_ops.py
 00:05 [edit] tests/test_math.py
@@ -100,7 +100,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | --- | --- | --- |
 | `codex` | 省略 `-m` 时使用本机 Codex 默认模型（当前旗舰为 `gpt-6.3-astra`，`-e medium`） | `-e high`（需要 500K 大上下文、更省额度或 `ultrafast` 时可显式 `-m gpt-6.2-sol`；`-e ultra`/`-e persistent` 仅在明确要求时启用） |
 | `claude` | `opus`（`-e medium`） | `opus`（`-e high`） |
-| `qoder` | `DeepSeek-Flash`（`-e medium`） | `DeepSeek-Flash`（`-e high`，也可显式 `-m MiniMax-M4` / `-m Step-5`） |
+| `qoder` | `DeepSeek-Flash`（默认 `-e high`） | `DeepSeek-Flash`（`-e high`，也可显式 `-m MiniMax-M4` / `-m Step-5`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
 | `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`；`xhigh` 耗时长，并发启动时若符合下文的 SQLite 锁条件，运行器会自动重试一次） |
@@ -144,19 +144,19 @@ EOF
 
 单分支实现完成后，默认交给不同后端的常规主力模型（`-e medium` 即可；架构大改、高风险核心改动或发版前终审再升级旗舰模型与 `-e high`），在普通可写模式下运行。保持最小改动，聚焦真实的正确性、安全、回归、缺失测试和仓库检查问题，就地修复并仅在默认工具链上跑一次受影响的检查（把多版本/跨平台矩阵留给 CI），跳过极低概率的理论边界、顺手重构和风格吹毛求疵。需求或架构歧义、超范围大改只报告；没有问题就直接通过。默认 **1 轮收口**，跑绿并复核 diff 后即止，避免多轮审-修乒乓。
 
-### 只读评审
+### 只读调查与评审
 
-用 `--review` 并行请多个模型独立审查、评审方案，或在发版前做只读终审。自定义评审需要提示词，运行器会追加禁止改动文件、快照和临时产物的说明。启动摘要会显示当前的只读保障级别。
+用 `--review` 做只读线上排查、开放方案讨论、并行多模型评审或发版前终审。自定义评审需要提示词，运行器会自动保留通用安全底线（禁止擅自提交、访问凭证、安装依赖或在仓内写报告）并追加只读边界（禁止改仓库文件/临时产物，线上仅允许只读查询）。**普通自定义 `--review` 默认保留完整工具与网络访问能力**（`protection=prompt`，便于查线上日志或只读接口）；需要 OS/工具级物理只读隔离时再加 `--strict-read-only`。启动摘要会显示当前的只读保障级别：
 
-| 级别 | 后端 | 保障范围 |
+| 级别 | 触发方式与后端 | 保障范围 |
 | --- | --- | --- |
-| `sandbox` | Codex | 自定义和原生 diff 评审都使用 `--sandbox read-only -c approval_policy=never` |
-| `tools` | Pi | 只开放 `read`、`grep`、`find` 和 `ls`，禁用扩展和 MCP。需要使用无需扩展即可运行的模型 |
-| `prompt` | Claude、Qoder、Kimi、Devin、MiniMax、OpenCode | 依赖提示词或代理配置，仍可能写入文件 |
+| `prompt` | 所有后端的普通自定义 `--review` | 保留完整工具/网络能力，依赖提示词（OpenCode 附带 `--agent plan`）约束只读，仍存在工具写入能力 |
+| `sandbox` | Codex + `--strict-read-only`，或 Codex 原生目标（`--base`/`--commit`/`--uncommitted`） | 使用 `--sandbox read-only -c approval_policy=never`，强制文件系统只读与网络受限，并要求输出在仓库外 |
+| `tools` | Pi + `--strict-read-only` | 只开放 `read`、`grep`、`find` 和 `ls`，离线并禁用扩展与 MCP，执行启动写入预检，并要求输出在仓库外 |
 
-需要强制限制时，加上 `--strict-read-only`。必须同时指定 `--review` 或 Codex 原生目标（`--base`、`--commit`、`--uncommitted`）。严格模式仅允许 Codex 和 Pi，要求输出目录和报告都在工作区外，并拒绝指向仓库内的链接及已有多重硬链接的输出文件。需要文件系统级只读时选 Codex。原生目标不接受提示词，`--base` 和 `--commit` 不能传空值或纯空白。
+严格模式（`--strict-read-only`）仅允许 Codex 和 Pi，要求同时指定 `--review` 或 Codex 原生目标（`--base`、`--commit`、`--uncommitted`），要求输出目录和报告都在工作区外，并拒绝指向仓库内的链接及已有多重硬链接的输出文件（Codex 原生目标本身也默认强制执行仓外输出校验与只读沙盒）。原生目标不接受提示词，`--base` 和 `--commit` 不能传空值或纯空白。
 
-Pi 评审跳过启动时的包安装。有待迁移的 `.pi/commands`、会在仓库内创建设置锁的 `.pi/settings.json`，或仓库内的 Pi 配置目录时，运行器会在启动 Pi 前报错。若会话目录位于仓库内，可用 `--ephemeral` 做一次性评审，或把会话目录配置到仓库外，以便后续续跑。
+Pi 严格模式评审会跳过启动包安装，并在检测到 `.pi/commands` 待迁移、`.pi/settings.json` 锁文件风险或仓内配置/会话目录时提前拦截（会话目录在仓内时可加 `--ephemeral` 或移到仓外）。
 
 OpenCode 评审使用 `--agent plan`，同时在提示词中禁止写入计划文件以及通过 shell 或其他工具修改文件。评审仍沿用用户配置，并使用 `--auto` 自动批准未被明确拒绝的权限；这些提示不能保证只读。需要在文件系统层面强制只读时，请使用操作系统沙箱。
 

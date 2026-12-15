@@ -13,17 +13,17 @@ Run `python3 "<skill-dir>/scripts/run_worker.py" --doctor [backend]` to check lo
 | Pi | pi | yes | yes | yes | tools (`--strict-read-only`) |
 | OpenCode | opencode | yes | yes | archive | prompt |
 
-Ephemeral runs omit the reusable `sid` file. The runner rejects `--ephemeral` with `--resume` or `--fork`. In PowerShell use `--resume (Get-Content "$d/sid")`.
+Ephemeral runs omit the reusable `sid` file. The runner rejects `--ephemeral` with `--resume` or `--fork`, and rejects `--review` with `--resume` or `--fork`. Note that `--resume` recomputes default `-m` and `-e` when omitted—pass them explicitly if you need to preserve a non-default model or effort (such as `-e high` or `-e persistent`). All runs—including custom `--review`—inject common safety guardrails (no unrequested commits/pushes, credential access, dependency installs, or in-repo report files). In PowerShell use `--resume (Get-Content "$d/sid")`.
 
 ## Codex
 
 Omitting `-m` lets Codex choose its default (e.g. `gpt-6.3-astra`). Consider `-m gpt-6.2-sol` for a 500K context or lower quota use. Keep `--tier default`. Use `fast`, model-specific `ultrafast`, or `-e ultra` / `-e persistent` only on explicit request. Normal effort is medium, review effort high. Codex 0.177.3 reports delegation, input, wait and close operations through `collab_tool_call`. Completed calls count as steps.
 
-Only Codex supports `--skip-git-repo-check` outside Git. Custom `--review` keeps normal tool/network access with prompt-level read-only boundaries (`protection=prompt`) so workers can inspect live logs or read-only APIs; add `--strict-read-only` (or use native `--base`/`--commit`/`--uncommitted`) to enforce Codex's read-only OS sandbox (`protection=sandbox`). A resumed session is writable even if the previous run was a review.
+Only Codex supports `--skip-git-repo-check` outside Git. Custom `--review` keeps normal tool/network access with prompt-level read-only and common safety guardrails (`protection=prompt`) so workers can inspect live logs or read-only APIs; add `--strict-read-only` (or use native `--base`/`--commit`/`--uncommitted`) to enforce Codex's read-only OS sandbox (`protection=sandbox`) and external output path checks. A resumed session is writable even if the previous run was a review—always lift the read-only instruction explicitly in the resume prompt.
 
 ## Claude and Qoder
 
-Claude defaults to `opus` (e.g. `claude-opus-5-5`; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `DeepSeek-Flash` and also accepts `-m MiniMax-M4` or `-m Step-5`. Both default to medium effort and high for review.
+Claude defaults to `opus` (`-e medium` normal, `-e high` review; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `DeepSeek-Flash` with `-e high` in both normal and review runs (fast/cost-effective for triage, cross-review, and bounded edits; also accepts `-m MiniMax-M4` or `-m Step-5`).
 
 ## Kimi and Devin
 

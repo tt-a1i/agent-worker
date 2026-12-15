@@ -329,7 +329,7 @@ class Ctx:
             (BACKEND_SPECS[self.backend].review_protection if self.strict_review else "prompt")
             if is_review else None
         )
-        if args.strict_read_only:
+        if self.strict_review:
             root = checkout_root(pathlib.Path(self.repo))
             if args.out_file:
                 check_review_output(pathlib.Path(os.path.abspath(args.out_file)), root)
@@ -351,7 +351,7 @@ class Ctx:
         if self.backend in ("codex", "minimax"):
             self.stage_file = self.out_dir / f".out.stage.{os.getpid()}.md"
             records += (self.stage_file,)
-        if args.strict_read_only:
+        if self.strict_review:
             for path in (self.out_file, *records):
                 check_review_output(path, root)
         report = self.out_file.resolve()
@@ -434,8 +434,8 @@ def write_private_text(path: pathlib.Path, text: str) -> None:
 
 def worker_instructions(ctx: Ctx) -> str:
     if ctx.uses_cjk:
-        return PROGRESS_HINT if ctx.is_review else f"{PROGRESS_HINT} {DEFAULT_WRITE_BOUNDARIES}"
-    return PROGRESS_HINT_EN if ctx.is_review else f"{PROGRESS_HINT_EN} {DEFAULT_WRITE_BOUNDARIES_EN}"
+        return f"{PROGRESS_HINT} {DEFAULT_WRITE_BOUNDARIES}"
+    return f"{PROGRESS_HINT_EN} {DEFAULT_WRITE_BOUNDARIES_EN}"
 
 
 def print_warning(msg: str) -> None:

@@ -67,7 +67,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("-r", "--resume", default=None, metavar="SID", help="Resume an existing session (Pi also accepts a JSONL path)")
     mode.add_argument("--fork", default=None, metavar="SID", help="Fork an existing session (Pi also accepts a JSONL path)")
-    mode.add_argument("--review", action="store_true", help="Review mode / review default model")
+    mode.add_argument("--review", action="store_true",
+                      help="Read-only investigation, discussion, or review mode (prompt-protected with full tool access; add --strict-read-only for OS/tool isolation)")
     ap.add_argument("--strict-read-only", action="store_true",
                     help="Enforce OS/tool read-only isolation (Codex read-only sandbox or Pi read-only tools) and external outputs")
     target = ap.add_mutually_exclusive_group()
