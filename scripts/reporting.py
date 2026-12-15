@@ -324,7 +324,11 @@ class Ctx:
         self.repo = os.path.abspath(args.repo)
         self.repo_name = os.path.basename(self.repo.rstrip("/\\")) or self.repo
         self.mode = "resume" if args.resume else "fork" if args.fork else "review" if is_review else "exec"
-        self.review_protection = BACKEND_SPECS[self.backend].review_protection if is_review else None
+        self.strict_review = bool(is_review and (args.strict_read_only or fixed_review_target))
+        self.review_protection = (
+            (BACKEND_SPECS[self.backend].review_protection if self.strict_review else "prompt")
+            if is_review else None
+        )
         if args.strict_read_only:
             root = checkout_root(pathlib.Path(self.repo))
             if args.out_file:

@@ -380,22 +380,40 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(argv[-len(target):], list(target))
                 self.assertNotIn("-", argv)
 
-    def test_codex_custom_review_runs_in_the_resumable_thread_with_read_only_sandbox(self):
+    def test_codex_custom_review_decouples_full_access_from_strict_sandbox(self):
         argv_file = self.dir / "codex-review-prompt-argv.json"
+        prompt_file = self.dir / "codex-review-prompt.txt"
         mock = self.write_mock("codex", """
+            Path = __import__("pathlib").Path
+            Path(os.environ["MOCK_PROMPT"]).write_text(sys.stdin.read(), encoding="utf-8")
             print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "reviewed"}}), flush=True)
             print(json.dumps({"type": "turn.completed"}), flush=True)
         """)
-        proc, outdir = self.run_cli("codex", mock, "--review", prompt="please review", env_extra={"MOCK_ARGV": str(argv_file)})
+        env = {"MOCK_ARGV": str(argv_file), "MOCK_PROMPT": str(prompt_file)}
+        proc, outdir = self.run_cli("codex", mock, "--review", prompt="please review", env_extra=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "reviewed")
+        self.assertIn("[start] codex default (high) mode=review protection=prompt", proc.stdout)
+        self.assertEqual(json.loads(self.read(outdir, "result.json"))["review_protection"], "prompt")
         argv = json.loads(argv_file.read_text(encoding="utf-8"))
         self.assertEqual(argv[-1], "-")
         self.assertNotIn("review", argv)
-        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
-        self.assertEqual(argv[argv.index("approval_policy=never") - 1], "-c")
-        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
+        self.assertNotIn("--sandbox", argv)
+        self.assertIn("--dangerously-bypass-approvals-and-sandbox", argv)
         self.assertIn("model_reasoning_effort=high", argv)
+        self.assertIn("read-only queries only", prompt_file.read_text(encoding="utf-8"))
+
+        strict_proc, strict_out = self.run_cli(
+            "codex", mock, "--review", "--strict-read-only", prompt="please review", env_extra=env
+        )
+        self.assertEqual(strict_proc.returncode, 0, strict_proc.stderr)
+        self.assertIn("[start] codex default (high) mode=review protection=sandbox strict=true", strict_proc.stdout)
+        self.assertEqual(json.loads(self.read(strict_out, "result.json"))["review_protection"], "sandbox")
+        strict_argv = json.loads(argv_file.read_text(encoding="utf-8"))
+        self.assertEqual(strict_argv[-1], "-")
+        self.assertEqual(strict_argv[strict_argv.index("--sandbox") + 1], "read-only")
+        self.assertEqual(strict_argv[strict_argv.index("approval_policy=never") - 1], "-c")
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", strict_argv)
 
     def test_codex_strict_review_keeps_sandbox_with_custom_provider(self):
         (self.codex_home / "config.toml").write_text('model_provider = "relay"\n', encoding="utf-8")
@@ -676,23 +694,24 @@ class WorkerTests(unittest.TestCase):
                     self.assertEqual(self.read(outdir, "failure.md").count(hint), 0 if flags else 1)
 
     def test_isolated_write_failure_checks_checkout_before_resume(self):
-        for flags, event, review, can_retry, can_resume in (
+        for flags, event, strict_review, can_retry, can_resume in (
             ((), {"type": "thread.started", "thread_id": "confirmed"}, False, False, True),
             (("--ephemeral",), {"type": "thread.started", "thread_id": "confirmed"}, False, False, False),
             ((), {"type": "item.completed", "item": {"type": "file_change"}}, False, False, False),
             ((), {"type": "item.started", "item": {"type": "command_execution"}}, False, False, False),
-            ((), {"type": "thread.started", "thread_id": "confirmed"}, True, True, False),
+            (("--review",), {"type": "thread.started", "thread_id": "confirmed"}, False, False, False),
+            (("--review", "--strict-read-only"), {"type": "thread.started", "thread_id": "confirmed"}, True, True, False),
         ):
-            with self.subTest(flags=flags, event=event, review=review):
+            with self.subTest(flags=flags, event=event, strict_review=strict_review):
                 mock = self.write_mock("codex", f"""
                     print(json.dumps({event!r}))
                     print(json.dumps({{"type": "turn.failed", "error": {{"message": "HTTP 403"}}}}))
                 """)
-                proc, outdir = self.run_cli("codex", mock, *flags, *(("--review",) if review else ()), prompt="go")
+                proc, outdir = self.run_cli("codex", mock, *flags, prompt="go")
                 self.assertEqual(proc.returncode, 1, proc.stderr)
                 self.assertEqual("--include-user-config" in proc.stdout, can_retry)
                 self.assertEqual("--resume" in proc.stdout, can_resume)
-                self.assertEqual("check changes" in proc.stdout, not review)
+                self.assertEqual("check changes" in proc.stdout, not strict_review)
                 report = self.read(outdir, "failure.md")
                 self.assertIn("turn.failed: HTTP 403", report)
                 self.assertIn(f"SID: {event.get('thread_id', '（无）')}", report)
@@ -989,25 +1008,25 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "review ok")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-q")
-        self.assertIn("[start] qoder Step-5 (high) mode=review protection=prompt", proc.stdout)
+        self.assertIn("[start] qoder DeepSeek-Flash (high) mode=review protection=prompt", proc.stdout)
         self.assertIn("credits=1.25", proc.stdout)
         self.assertIn("[test]", proc.stdout)
         argv = json.loads(argv_file.read_text(encoding="utf-8"))
-        self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
+        self.assertEqual(argv[argv.index("-m") + 1], "DeepSeek-Flash")
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "high")
         self.assertIn("--strict-mcp-config", argv)
         self.assertIn("project,local", argv)
 
-    def test_qoder_default_model_is_step_5(self):
+    def test_qoder_default_model_is_deepseek_flash(self):
         argv_file = self.dir / "qoder-default-argv.json"
         mock = self.write_mock("qoder", """
             print(json.dumps({"type": "result", "session_id": "s", "is_error": False, "result": "ok"}), flush=True)
         """)
         proc, _ = self.run_cli("qoder", mock, prompt="go", env_extra={"MOCK_ARGV": str(argv_file)})
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("[start] qoder Step-5 (medium)", proc.stdout)
+        self.assertIn("[start] qoder DeepSeek-Flash (medium)", proc.stdout)
         argv = json.loads(argv_file.read_text(encoding="utf-8"))
-        self.assertEqual(argv[argv.index("-m") + 1], "Step-5")
+        self.assertEqual(argv[argv.index("-m") + 1], "DeepSeek-Flash")
         self.assertEqual(argv[argv.index("--reasoning-effort") + 1], "medium")
 
     def test_devin_default_model_is_swe_2_1_high(self):
@@ -1304,7 +1323,7 @@ class WorkerTests(unittest.TestCase):
         commands = project / "commands"
         commands.mkdir()
         env = {"MOCK_ARGV": str(argv)}
-        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", prompt="review", env_extra=env)
+        proc, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", "--ephemeral", prompt="review", env_extra=env)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn(".pi/commands", self.read(outdir, "failure.md"))
         self.assertTrue(commands.is_dir())
@@ -1317,7 +1336,7 @@ class WorkerTests(unittest.TestCase):
             ("PI_CODING_AGENT_DIR", str(project / "agent"), "配置目录位于仓库内", ["--ephemeral"]),
         ):
             with self.subTest(variable=variable):
-                proc, outdir = self.run_cli("pi", mock, "--review", *flags, prompt="review",
+                proc, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", *flags, prompt="review",
                                             env_extra={**env, variable: value})
                 self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
                 self.assertIn(detail, self.read(outdir, "failure.md"))
@@ -1327,7 +1346,7 @@ class WorkerTests(unittest.TestCase):
         if os.name != "nt":
             alias = self.dir / "sessions-alias"
             alias.symlink_to(project, target_is_directory=True)
-            proc, outdir = self.run_cli("pi", mock, "--review", prompt="review", env_extra={
+            proc, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", prompt="review", env_extra={
                 **env, "PI_CODING_AGENT_SESSION_DIR": str(alias / "sessions"),
             })
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -1336,7 +1355,7 @@ class WorkerTests(unittest.TestCase):
 
         settings = project / "settings.json"
         settings.write_text("{}", encoding="utf-8")
-        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", prompt="review", env_extra=env)
+        proc, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", "--ephemeral", prompt="review", env_extra=env)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("会在仓库内创建锁", self.read(outdir, "failure.md"))
         self.assertFalse((project / "settings.json.lock").exists())
@@ -1355,10 +1374,10 @@ class WorkerTests(unittest.TestCase):
             }}))
         """)
         env = {"PI_CODING_AGENT_DIR": str(agent), "PI_CODING_AGENT_SESSION_DIR": ""}
-        proc, outdir = self.run_cli("pi", mock, "--review", prompt="review", env_extra=env)
+        proc, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", prompt="review", env_extra=env)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         self.assertIn("会话目录位于仓库内", self.read(outdir, "failure.md"))
-        proc, outdir = self.run_cli("pi", mock, "--review", "--ephemeral", prompt="review", env_extra=env)
+        proc, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", "--ephemeral", prompt="review", env_extra=env)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertFalse(sessions.exists())
 
@@ -1447,7 +1466,7 @@ class WorkerTests(unittest.TestCase):
         """)
         for option, expected_id in (("--resume", "review-id"), ("--fork", "fork-id")):
             with self.subTest(option=option):
-                reviewed, outdir = self.run_cli("pi", mock, "--review", prompt="inspect")
+                reviewed, outdir = self.run_cli("pi", mock, "--review", "--strict-read-only", prompt="inspect")
                 self.assertEqual(reviewed.returncode, 0, reviewed.stdout + reviewed.stderr)
                 sid = self.read(outdir, "sid").strip()
                 fixed, outdir = self.run_cli("pi", mock, option, sid, prompt="fix the finding")
@@ -1455,6 +1474,19 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(self.read(outdir, "sid").strip(), expected_id)
                 self.assertEqual((self.repo / ("write" + ("--session" if option == "--resume" else "--fork") + ".txt"))
                                  .read_text(encoding="utf-8"), "fixed")
+
+        prompt_only_mock = self.write_mock("pi", """
+            assert sys.argv[1:] == ["--print", "--mode", "json", "--no-session"]
+            prompt = sys.stdin.read()
+            assert "This is a read-only review." in prompt and "read-only queries only" in prompt
+            print(json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "prompt-reviewed"}],
+            }}))
+        """)
+        prompt_only, prompt_out = self.run_cli("pi", prompt_only_mock, "--review", "--ephemeral", prompt="inspect live logs")
+        self.assertEqual(prompt_only.returncode, 0, prompt_only.stdout + prompt_only.stderr)
+        self.assertIn("[start] pi default mode=review protection=prompt ephemeral=true", prompt_only.stdout)
+        self.assertEqual(self.read(prompt_out, "out.md"), "prompt-reviewed")
 
     def test_pi_empty_final_answer_fails(self):
         mock = self.write_mock("pi", """

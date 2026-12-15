@@ -40,7 +40,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 每个事件占一行，使用 ASCII 标签，说明保留任务语言。完整报告单独写入 `out.md`。
 
 ```text
-[start] qoder Step-5 (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
+[start] qoder DeepSeek-Flash (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
 00:02 [note] 我会修正乘法并补充零值测试。
 00:04 [edit] src/math_ops.py
 00:05 [edit] tests/test_math.py
@@ -100,7 +100,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | --- | --- | --- |
 | `codex` | 省略 `-m` 时使用本机 Codex 默认模型（当前旗舰为 `gpt-6.3-astra`，`-e medium`） | `-e high`（需要 500K 大上下文、更省额度或 `ultrafast` 时可显式 `-m gpt-6.2-sol`；`-e ultra`/`-e persistent` 仅在明确要求时启用） |
 | `claude` | `opus`（`-e medium`） | `opus`（`-e high`） |
-| `qoder` | `Step-5`（`-e medium`） | `Step-5`（`-e high`，重型/高风险任务可显式 `-m MiniMax-M4`） |
+| `qoder` | `DeepSeek-Flash`（`-e medium`） | `DeepSeek-Flash`（`-e high`，也可显式 `-m MiniMax-M4` / `-m Step-5`） |
 | `kimi` | 省略 `-m` 时读取 `~/.kimi-code/config.toml` 的 `default_model` | 显式传 `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high`（或显式传 `-m <model>`） |
 | `minimax` | 省略 `-m` 时使用本机 `mcode` 默认模型（如 `minimax/MiniMax-M4`，`-e medium`） | `-e high`（支持 `low`/`medium`/`high`/`xhigh`/`max`；`xhigh` 耗时长，并发启动时若符合下文的 SQLite 锁条件，运行器会自动重试一次） |

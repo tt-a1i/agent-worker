@@ -33,11 +33,13 @@ from scripts.runtime import nested_host_env_keys, probe_version, read_stdin_nonb
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 READ_ONLY_REVIEW = (
     "这是只读审查。禁止创建、修改或删除仓库中的任何文件，也禁止创建、修改或删除快照或临时产物。"
+    "如涉及线上环境、数据库、接口或远程主机，仅允许只读查询，严禁任何写操作或变更状态。"
     "只做只读检查，并在最终回复中报告发现。"
 )
 READ_ONLY_REVIEW_EN = (
     "This is a read-only review. Do not create, modify, or delete any files, snapshots, or temporary artifacts "
-    "in the repository. Inspect only and report your findings in your final response."
+    "in the repository. For any live services, databases, APIs, or remote hosts, use read-only queries only "
+    "and never mutate state. Inspect only and report your findings in your final response."
 )
 
 
@@ -67,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--fork", default=None, metavar="SID", help="Fork an existing session (Pi also accepts a JSONL path)")
     mode.add_argument("--review", action="store_true", help="Review mode / review default model")
     ap.add_argument("--strict-read-only", action="store_true",
-                    help="Require --review or a diff target, Codex sandbox or Pi read tools, and external outputs")
+                    help="Enforce OS/tool read-only isolation (Codex read-only sandbox or Pi read-only tools) and external outputs")
     target = ap.add_mutually_exclusive_group()
     target.add_argument("--base", help="Codex: review diff against base branch (implies --review)")
     target.add_argument("--commit", help="Codex: review a specific commit SHA (implies --review)")

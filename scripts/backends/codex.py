@@ -19,7 +19,7 @@ def run_codex(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
     cmd = [resolve_bin("codex"), "exec", "-C", ctx.repo]
     if not ctx.include_user_config:
         cmd.append("--ignore-user-config")
-    if ctx.is_review:
+    if ctx.strict_review:
         cmd.extend(["--sandbox", "read-only", "-c", "approval_policy=never"])
     else:
         cmd.append("--dangerously-bypass-approvals-and-sandbox")

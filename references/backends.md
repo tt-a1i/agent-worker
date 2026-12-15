@@ -2,15 +2,15 @@
 
 Run `python3 "<skill-dir>/scripts/run_worker.py" --doctor [backend]` to check local versions. Models and effort levels depend on the installed CLI and provider. Use `--thinking auto|on|off` for progress previews. This setting does not select reasoning effort.
 
-| Backend | Executable | Resume | Fork | Ephemeral | Review protection |
+| Backend | Executable | Resume | Fork | Ephemeral | Strict review protection |
 |---|---|---|---|---|---|
-| Codex | codex | yes | yes | yes | sandbox |
+| Codex | codex | yes | yes | yes | sandbox (`--strict-read-only` / native target) |
 | Claude | claude | yes | yes | yes | prompt |
 | Qoder | qodercli | yes | yes | yes | prompt |
 | Kimi | kimi | yes | yes | no | prompt |
 | Devin | devin | yes | no | no | prompt |
 | MiniMax | mcode | yes | no | no | prompt |
-| Pi | pi | yes | yes | yes | tools |
+| Pi | pi | yes | yes | yes | tools (`--strict-read-only`) |
 | OpenCode | opencode | yes | yes | archive | prompt |
 
 Ephemeral runs omit the reusable `sid` file. The runner rejects `--ephemeral` with `--resume` or `--fork`. In PowerShell use `--resume (Get-Content "$d/sid")`.
@@ -19,11 +19,11 @@ Ephemeral runs omit the reusable `sid` file. The runner rejects `--ephemeral` wi
 
 Omitting `-m` lets Codex choose its default (e.g. `gpt-6.3-astra`). Consider `-m gpt-6.2-sol` for a 500K context or lower quota use. Keep `--tier default`. Use `fast`, model-specific `ultrafast`, or `-e ultra` / `-e persistent` only on explicit request. Normal effort is medium, review effort high. Codex 0.177.3 reports delegation, input, wait and close operations through `collab_tool_call`. Completed calls count as steps.
 
-Only Codex supports `--skip-git-repo-check` outside Git. Custom and native reviews use a read-only sandbox. A resumed session is writable even if the previous run was a review.
+Only Codex supports `--skip-git-repo-check` outside Git. Custom `--review` keeps normal tool/network access with prompt-level read-only boundaries (`protection=prompt`) so workers can inspect live logs or read-only APIs; add `--strict-read-only` (or use native `--base`/`--commit`/`--uncommitted`) to enforce Codex's read-only OS sandbox (`protection=sandbox`). A resumed session is writable even if the previous run was a review.
 
 ## Claude and Qoder
 
-Claude defaults to `opus` (e.g. `claude-opus-5-5`; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `Step-5` and also accepts `-m MiniMax-M4` for heavy tasks. Both default to medium effort and high for review.
+Claude defaults to `opus` (e.g. `claude-opus-5-5`; pass `-m sonnet` for lighter tasks or `-m fable` for flagship escalation). Qoder defaults to `DeepSeek-Flash` and also accepts `-m MiniMax-M4` or `-m Step-5`. Both default to medium effort and high for review.
 
 ## Kimi and Devin
 
@@ -41,7 +41,7 @@ Concurrent launches can contend for the local SQLite database. The runner backs 
 
 With Pi v1.8.0, omit `-m` and `-e` for local defaults. Use `-m provider/id[:thinking]` or set `-e` to `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max` for Pi's `--thinking`.
 
-Review exposes only read, grep, find and ls, disables extensions and MCP, and skips startup package installs. Preflight blocks project command migrations, project settings locks and agent configuration inside the checkout. Use `--ephemeral` or move session storage outside the checkout if necessary. Check `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` and project/global `sessionDir` settings.
+Custom `--review` keeps Pi's normal tools with prompt-level read-only boundaries (`protection=prompt`). With `--strict-read-only`, review exposes only read, grep, find and ls, disables extensions and MCP, skips startup package installs, and runs preflight checks that block project command migrations, project settings locks, and agent configuration inside the checkout (`protection=tools`; use `--ephemeral` or move session storage outside the checkout if necessary). Check `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` and project/global `sessionDir` settings.
 
 Resume and fork accept IDs or JSONL paths. A resume file must have a valid header for the same working directory. Fork for a different checkout. Pi records `sid` only after locating the session file, using the canonical path on path-based resume. Continuing restores read, write, edit and shell tools.
 

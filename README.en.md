@@ -40,7 +40,7 @@ Once installed, ask your host agent naturally (*"Have Codex fix the failing pars
 Each event uses one line with an ASCII tag. Notes follow the prompt language. The full report is saved in `out.md`.
 
 ```text
-[start] qoder Step-5 (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
+[start] qoder DeepSeek-Flash (medium) repo=my-repo dir=/tmp/worker.qoder.A1b2C3
 00:02 [note] I will fix mul and add a test for zero.
 00:04 [edit] src/math_ops.py
 00:05 [edit] tests/test_math.py
@@ -100,7 +100,7 @@ Omit `-d` in either shell to use a new directory in the system temp folder. Open
 | --- | --- | --- |
 | `codex` | Codex built-in default when `-m` is omitted (currently flagship `gpt-6.3-astra`, `-e medium`) | `-e high` (pass `-m gpt-6.2-sol` when 500K context, lower quota, or `ultrafast` is preferred; reserve `-e ultra`/`-e persistent` for explicit requests) |
 | `claude` | `opus` (`-e medium`) | `opus` (`-e high`) |
-| `qoder` | `Step-5` (`-e medium`) | `Step-5` (`-e high`; pass `-m MiniMax-M4` for heavy/high-stakes tasks) |
+| `qoder` | `DeepSeek-Flash` (`-e medium`) | `DeepSeek-Flash` (`-e high`; also accepts `-m MiniMax-M4` / `-m Step-5`) |
 | `kimi` | `-m` omitted → `default_model` from `~/.kimi-code/config.toml` | pass explicit `-m <alias>` |
 | `devin` | `swe-2-1-high` | `swe-2-1-high` (or pass explicit `-m <model>`) |
 | `minimax` | `mcode` built-in default when `-m` is omitted (e.g. `minimax/MiniMax-M4`, `-e medium`) | `-e high` (supports `low`/`medium`/`high`/`xhigh`/`max`; `xhigh` often runs 20–40m+, and the runner retries eligible SQLite startup locks once) |

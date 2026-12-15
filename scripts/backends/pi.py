@@ -108,7 +108,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         resume_path = _pi_resume_path(a.resume, repo) if a.resume is not None else None
         agent_dir = _pi_path(os.environ.get("PI_CODING_AGENT_DIR") or "~/.pi/agent", repo)
         session_dir = None if a.ephemeral or resume_path else _pi_session_directory(repo, agent_dir)
-        if ctx.is_review:
+        if ctx.strict_review:
             _pi_review_preflight(repo, agent_dir, session_dir)
     except (OSError, ValueError, RuntimeError) as exc:
         ctx.failure_kind = "preflight"
@@ -127,7 +127,7 @@ def run_pi(ctx: Ctx, ui: UI) -> tuple[int, int, str]:
         cmd.extend(["--fork", a.fork])
     elif a.ephemeral:
         cmd.append("--no-session")
-    if ctx.is_review:
+    if ctx.strict_review:
         cmd.extend(["--tools", "read,grep,find,ls", "--no-extensions", "--no-mcp", "--offline"])
     elif a.resume is not None or a.fork is not None:
         cmd.extend(["--tools", "+read,+bash,+edit,+write"])
