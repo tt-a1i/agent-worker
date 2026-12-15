@@ -5,8 +5,6 @@ import json
 import os
 import pathlib
 import re
-from urllib.parse import urlsplit
-from urllib.request import url2pathname
 
 from scripts.config import WINDOWS, resolve_bin
 from scripts.reporting import (
@@ -18,6 +16,9 @@ from scripts.runtime import execute, jsonl_sink
 
 def _pi_path(value: str, repo: pathlib.Path) -> pathlib.Path:
     if value.startswith("file://"):
+        from urllib.parse import urlsplit
+        from urllib.request import url2pathname
+
         url = urlsplit(value)
         if url.netloc.lower() not in ("", "localhost"):
             if not WINDOWS:

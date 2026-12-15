@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import json
 import os
 import pathlib
+import re
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
+import traceback
 import unittest
 import warnings
 from types import SimpleNamespace
@@ -61,6 +65,183 @@ def tool_node(path, name="Edit", text="正在处理"):
     )
 
 
+_FAKE_PID_SEQ = itertools.count(900_000_000)
+_REAL_SUBPROC_RE = re.compile(r"\b(?:sleep\s*\(|subprocess\b|signal\b|os\.kill\b|os\.fork\b|multiprocessing\b)")
+_COMPILED_MOCK_CACHE: dict[str, object] = {}
+
+
+class _NoopJob:
+    def close(self) -> None:
+        pass
+
+
+class _CaptureStdin:
+    def __init__(self, buf: io.BytesIO, ready: threading.Event):
+        self._buf = buf
+        self._ready = ready
+
+    def write(self, data: bytes) -> int:
+        return self._buf.write(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self._ready.set()
+
+
+class _InProcessMockProc:
+    """Execute a pure-Python test mock in-process while keeping real pipe/sink/runtime plumbing."""
+
+    def __init__(self, source: str, cmd: list[str], *, env: dict[str, str], cwd, stdin_mode, stderr_target):
+        self.pid = next(_FAKE_PID_SEQ)
+        self._source = source
+        self._cmd = [str(part) for part in cmd]
+        self._env = env
+        self._cwd = None if cwd is None else os.fspath(cwd)
+        self._stderr_target = stderr_target
+        self._stdin_buf = io.BytesIO()
+        self._stdin_ready = threading.Event()
+        if stdin_mode == subprocess.PIPE:
+            self.stdin = _CaptureStdin(self._stdin_buf, self._stdin_ready)
+        else:
+            self.stdin = None
+            self._stdin_ready.set()
+        self._r_fd, self._w_fd = os.pipe()
+        self._stdout_file = os.fdopen(self._r_fd, "rb")
+        self._ran = False
+        self.returncode: int | None = None
+
+    @property
+    def stdout(self):
+        self._ensure_ran()
+        return self._stdout_file
+
+    def _write_pipe(self, data: bytes) -> None:
+        w_fd = self._w_fd
+        self._w_fd = -1
+        if w_fd < 0:
+            return
+        if len(data) <= 32768:
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.write(w_fd, view[written:])
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+            return
+
+        def writer() -> None:
+            try:
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    written += os.write(w_fd, view[written:written + 32768])
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(w_fd)
+                except OSError:
+                    pass
+
+        threading.Thread(target=writer, daemon=True).start()
+
+    def _ensure_ran(self) -> None:
+        if self._ran:
+            return
+        self._ran = True
+        self._stdin_ready.wait(timeout=5.0)
+        stdin_bytes = self._stdin_buf.getvalue()
+        out_raw = io.BytesIO()
+        merge_stderr = self._stderr_target == subprocess.STDOUT
+        err_raw = out_raw if merge_stderr else io.BytesIO()
+        mock_in = io.TextIOWrapper(io.BytesIO(stdin_bytes), encoding="utf-8", errors="replace")
+        mock_out = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", write_through=True)
+        mock_err = mock_out if merge_stderr else io.TextIOWrapper(err_raw, encoding="utf-8", errors="replace", write_through=True)
+
+        old_argv = sys.argv
+        old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+        old_cwd = os.getcwd()
+        rc = 0
+        try:
+            code = _COMPILED_MOCK_CACHE.get(self._source)
+            if code is None:
+                code = compile(self._source, "<mock>", "exec")
+                _COMPILED_MOCK_CACHE[self._source] = code
+            with patch.dict(os.environ, self._env, clear=True):
+                if self._cwd is not None:
+                    os.chdir(self._cwd)
+                sys.argv = self._cmd
+                sys.stdin, sys.stdout, sys.stderr = mock_in, mock_out, mock_err
+                ns = {"__name__": "__main__", "__file__": self._cmd[0]}
+                try:
+                    exec(code, ns)
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        mock_err.write(f"{exc.code}\n")
+                        rc = 1
+                except Exception:
+                    traceback.print_exc(file=mock_err)
+                    rc = 1
+                finally:
+                    for obj in ns.values():
+                        if isinstance(obj, sqlite3.Connection):
+                            try:
+                                obj.close()
+                            except sqlite3.Error:
+                                pass
+        finally:
+            try:
+                mock_out.flush()
+                if not merge_stderr:
+                    mock_err.flush()
+            finally:
+                sys.argv = old_argv
+                sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+                if os.getcwd() != old_cwd:
+                    os.chdir(old_cwd)
+                mock_in.detach()
+                mock_out.detach()
+                if not merge_stderr:
+                    mock_err.detach()
+
+        out_bytes = out_raw.getvalue()
+        if not merge_stderr and self._stderr_target is not None and hasattr(self._stderr_target, "write"):
+            err_bytes = err_raw.getvalue()
+            if err_bytes:
+                self._stderr_target.write(err_bytes.decode("utf-8", errors="replace"))
+                self._stderr_target.flush()
+        self.returncode = rc
+        self._write_pipe(out_bytes)
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self._ensure_ran()
+        return self.returncode
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+    def send_signal(self, sig) -> None:
+        pass
+
+
 class WorkerTests(unittest.TestCase):
     maxDiff = None
 
@@ -72,6 +253,7 @@ class WorkerTests(unittest.TestCase):
         self.codex_home = self.dir / "codex-home"
         self.codex_home.mkdir()
         self._counter = 0
+        self._mock_sources: dict[str, str] = {}
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -83,13 +265,23 @@ class WorkerTests(unittest.TestCase):
     def write_mock(self, backend, body):
         path = self.path(f"mock-{backend}")
         script = path.with_suffix(".py") if os.name == "nt" else path
-        script.write_text(MOCK_HEADER + textwrap.dedent(body), encoding="utf-8")
+        source = MOCK_HEADER + textwrap.dedent(body)
+        script.write_text(source, encoding="utf-8")
         if os.name == "nt":
             path = path.with_suffix(".cmd")
             path.write_bytes(f'@echo off\r\n"%MOCK_PYTHON_EXE%" "%~dp0{script.name}" %*\r\n'.encode("ascii"))
         else:
             path.chmod(0o755)
+        if not _REAL_SUBPROC_RE.search(body):
+            for key in (os.path.abspath(path), os.path.realpath(path)):
+                self._mock_sources[key] = source
         return path
+
+    def register_mock_alias(self, new_path, orig_path):
+        source = self._mock_sources.get(os.path.abspath(orig_path)) or self._mock_sources.get(os.path.realpath(orig_path))
+        if source is not None:
+            for key in (os.path.abspath(new_path), os.path.realpath(new_path)):
+                self._mock_sources[key] = source
 
     def env_for(self, backend, mock, env_extra=None):
         env = {
@@ -113,7 +305,7 @@ class WorkerTests(unittest.TestCase):
         return env
 
     def run_cli(self, backend, mock, *args, prompt=None, stdin_text=None, env_extra=None,
-                timeout=90, repo=None, cwd=None, outdir=None):
+                timeout=90, repo=None, cwd=None, outdir=None, real_subprocess=False):
         if outdir is None:
             outdir = self.path("out")
         outdir_path = pathlib.Path(outdir)
@@ -124,19 +316,123 @@ class WorkerTests(unittest.TestCase):
             argv.append(prompt)
         proc = self.run_argv(
             backend, mock, argv, stdin_text=stdin_text or "",
-            env_extra=env_extra, cwd=cwd, timeout=timeout,
+            env_extra=env_extra, cwd=cwd, timeout=timeout, real_subprocess=real_subprocess,
         )
         return proc, outdir_path
 
-    def run_argv(self, backend, mock, argv, *, stdin_text="", env_extra=None, cwd=None, timeout=90):
-        return subprocess.run(
-            [sys.executable, str(SCRIPT), backend, *argv],
-            input=stdin_text,
-            capture_output=True,
-            encoding="utf-8",
-            env=self.env_for(backend, mock, env_extra),
-            cwd=cwd,
-            timeout=timeout,
+    def _lookup_inproc_mock(self, cmd0: str) -> str | None:
+        if not cmd0:
+            return None
+        abs_path = os.path.abspath(cmd0)
+        source = self._mock_sources.get(abs_path) or self._mock_sources.get(os.path.realpath(abs_path))
+        if source is None:
+            return None
+        if not os.path.isfile(abs_path):
+            return None
+        if os.name != "nt" and not os.access(abs_path, os.X_OK):
+            return None
+        return source
+
+    def run_argv(self, backend, mock, argv, *, stdin_text="", env_extra=None, cwd=None, timeout=90,
+                 real_subprocess=False):
+        env = self.env_for(backend, mock, env_extra)
+        raw_argv = [backend, *[str(a) for a in argv]] if backend is not None else [str(a) for a in argv]
+        return self._exec_cli(
+            raw_argv, env=env, stdin_text=stdin_text, cwd=cwd, timeout=timeout,
+            real_subprocess=real_subprocess,
+        )
+
+    def _exec_cli(self, raw_argv, *, env, stdin_text="", cwd=None, timeout=90, real_subprocess=False):
+        full_argv = [str(SCRIPT), *[str(a) for a in raw_argv]]
+        if real_subprocess or self._testMethodName.startswith("test_windows_"):
+            return subprocess.run(
+                [sys.executable, *full_argv],
+                input=stdin_text,
+                capture_output=True,
+                encoding="utf-8",
+                env=env,
+                cwd=cwd,
+                timeout=timeout,
+            )
+
+        orig_popen_worker = runtime._popen_worker
+        orig_killpg = runtime._killpg
+        fake_pids: set[int] = set()
+
+        def patched_popen_worker(cmd, *, backend=None, **kwargs):
+            source = self._lookup_inproc_mock(str(cmd[0])) if cmd else None
+            if source is None:
+                return orig_popen_worker(cmd, backend=backend, **kwargs)
+            proc_env = kwargs.get("env")
+            drop_keys = runtime.nested_host_env_keys(backend, proc_env)
+            eff_env = (os.environ if proc_env is None else proc_env).copy()
+            for key in drop_keys:
+                eff_env.pop(key, None)
+            if runtime.WINDOWS:
+                eff_env = {key.upper(): value for key, value in eff_env.items()}
+                eff_env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+            proc = _InProcessMockProc(
+                source, cmd, env=eff_env, cwd=kwargs.get("cwd"),
+                stdin_mode=kwargs.get("stdin"), stderr_target=kwargs.get("stderr"),
+            )
+            fake_pids.add(proc.pid)
+            return proc, (_NoopJob() if runtime.WINDOWS else None)
+
+        def patched_killpg(pgid: int, sig: int) -> None:
+            if pgid in fake_pids:
+                return
+            orig_killpg(pgid, sig)
+
+        out_raw = io.BytesIO()
+        err_raw = io.BytesIO()
+        stdout_wrap = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", write_through=True)
+        stderr_wrap = io.TextIOWrapper(err_raw, encoding="utf-8", errors="replace", write_through=True)
+        stdin_file = tempfile.TemporaryFile()
+        stdin_file.write(stdin_text.encode("utf-8"))
+        stdin_file.seek(0)
+        stdin_wrap = io.TextIOWrapper(stdin_file, encoding="utf-8", errors="replace")
+
+        old_argv = sys.argv
+        old_in, old_out, old_err = sys.stdin, sys.stdout, sys.stderr
+        old_cwd = os.getcwd()
+        rc = 0
+        try:
+            with patch.dict(os.environ, env, clear=True), \
+                    patch.object(tempfile, "tempdir", None), \
+                    patch.object(runtime, "_popen_worker", side_effect=patched_popen_worker), \
+                    patch.object(runtime, "_killpg", side_effect=patched_killpg):
+                if cwd is not None:
+                    os.chdir(cwd)
+                sys.argv = full_argv
+                sys.stdin, sys.stdout, sys.stderr = stdin_wrap, stdout_wrap, stderr_wrap
+                try:
+                    rc = run_worker.main()
+                except SystemExit as exc:
+                    if exc.code is None:
+                        rc = 0
+                    elif isinstance(exc.code, int):
+                        rc = exc.code
+                    else:
+                        stderr_wrap.write(f"{exc.code}\n")
+                        rc = 1
+        finally:
+            try:
+                stdout_wrap.flush()
+                stderr_wrap.flush()
+            finally:
+                sys.argv = old_argv
+                sys.stdin, sys.stdout, sys.stderr = old_in, old_out, old_err
+                if os.getcwd() != old_cwd:
+                    os.chdir(old_cwd)
+                stdout_wrap.detach()
+                stderr_wrap.detach()
+                stdin_wrap.close()
+
+        return subprocess.CompletedProcess(
+            [sys.executable, *full_argv],
+            rc,
+            out_raw.getvalue().decode("utf-8", errors="replace"),
+            err_raw.getvalue().decode("utf-8", errors="replace"),
         )
 
     def read(self, outdir, name):
@@ -275,7 +571,8 @@ class WorkerTests(unittest.TestCase):
                 print(json.dumps({"type":"item.completed","item":{"type":"web_search","id":str(i)}}), flush=True)
             time.sleep(10)
         """)
-        proc, out = self.run_cli("codex", mock, "--timeout", "1.5", prompt="go")
+        with patch.object(runtime, "TERM_GRACE", 0.1):
+            proc, out = self.run_cli("codex", mock, "--timeout", "1.5", prompt="go")
         self.assertEqual(proc.returncode, 124, proc.stderr)
         failure = self.read(out, "failure.md")
         self.assertRegex(failure, r"最后有效进展距终止: \d+s")
@@ -620,13 +917,14 @@ class WorkerTests(unittest.TestCase):
         outdir = self.path("doctor-output")
         argv_file = self.path("doctor-argv")
         env = self.env_for("codex", mock, {"AGENT_WORKER_CONFIG": str(config), "MOCK_ARGV": str(argv_file)})
-        for backend in ("CLAUDE", "QODER", "KIMI", "DEVIN", "MINIMAX", "PI"):
-            env[f"AGENT_WORKER_{backend}_BIN"] = str(self.dir / f"absent-{backend}")
+        for backend in worker_config.BACKENDS:
+            if backend != "codex":
+                env[f"AGENT_WORKER_{backend.upper()}_BIN"] = str(self.dir / f"absent-{backend}")
         for flags in ([], ["codex"], ["claude"]):
             with self.subTest(flags=flags):
-                proc = subprocess.run(
-                    [sys.executable, str(SCRIPT), "--doctor", *flags, "-d", str(outdir)],
-                    input="", capture_output=True, encoding="utf-8", env=env, cwd=self.repo, timeout=10,
+                proc = self._exec_cli(
+                    ["--doctor", *flags, "-d", str(outdir)],
+                    env=env, cwd=self.repo, timeout=10,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(proc.stderr, "")
@@ -862,16 +1160,33 @@ class WorkerTests(unittest.TestCase):
                 self.assertIn("finite number of seconds greater than zero", proc.stderr)
                 self.assertFalse(outdir.exists())
 
+    def test_real_subprocess_cli_entrypoint_e2e(self):
+        mock = self.write_mock("codex", """
+            if sys.argv[1:] == ["--version"]:
+                print("mock-codex 9.9.9")
+            else:
+                print(json.dumps({"type": "thread.started", "thread_id": "e2e-sid"}))
+                print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "e2e ok"}}))
+        """)
+        proc, outdir = self.run_cli("codex", mock, prompt="go", real_subprocess=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.read(outdir, "out.md"), "e2e ok")
+        self.assertEqual(self.read(outdir, "sid").strip(), "e2e-sid")
+        doc = self._exec_cli(["--doctor", "codex"], env=self.env_for("codex", mock), real_subprocess=True)
+        self.assertEqual(doc.returncode, 0, doc.stderr)
+        self.assertIn("mock-codex 9.9.9", doc.stdout)
+
     def test_kimi_fork_and_task_share_the_run_timeout(self):
         mock = self.write_mock("kimi", """
             if sys.argv[1] == "fork":
-                time.sleep(0.7)
+                time.sleep(0.4)
                 print("Forked to session_new")
             else:
-                time.sleep(1.7)
+                time.sleep(2.0)
                 print(json.dumps({"role": "assistant", "content": "done"}))
         """)
-        proc, outdir = self.run_cli("kimi", mock, "--fork", "old", "--timeout", "2", prompt="go", timeout=10)
+        with patch.object(runtime, "TERM_GRACE", 0.1):
+            proc, outdir = self.run_cli("kimi", mock, "--fork", "old", "--timeout", "1.5", prompt="go", timeout=10)
         self.assertEqual(proc.returncode, 124, proc.stderr)
         self.assertEqual(self.read(outdir, "sid").strip(), "session_new")
         self.assertIn("超时: 是", self.read(outdir, "failure.md"))
@@ -2162,7 +2477,8 @@ class WorkerTests(unittest.TestCase):
             print("second attempt", file=sys.stderr)
             print(json.dumps({"type":"exec.completed","result":{"status":"succeeded","output":"recovered"}}))
         """)
-        proc, out = self.run_cli("minimax", mock, prompt="go")
+        with patch.object(minimax.time, "sleep"):
+            proc, out = self.run_cli("minimax", mock, prompt="go")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         info = json.loads(self.read(out, "result.json"))
         self.assertTrue(info["startup_busy"] and info["startup_retried"])
@@ -2179,7 +2495,8 @@ class WorkerTests(unittest.TestCase):
             print("database is locked", file=sys.stderr)
             sys.exit(4)
         """)
-        proc, out = self.run_cli("minimax", mock, prompt="go")
+        with patch.object(minimax.time, "sleep"):
+            proc, out = self.run_cli("minimax", mock, prompt="go")
         self.assertEqual(proc.returncode, 4, proc.stderr)
         self.assertEqual(self.read(out, "stderr.log").count("database is locked"), 2)
         self.assertEqual(json.loads(self.read(out, "result.json"))["failure_kind"], "startup_busy")
@@ -2262,19 +2579,20 @@ class WorkerTests(unittest.TestCase):
             sys.stdout.buffer.write(b"devin final\\r\\nsecond line")
             sys.stdout.buffer.flush()
         """)
-        proc, outdir = self.run_cli(
-            "devin",
-            mock,
-            prompt="do devin",
-            outdir=outdir,
-            env_extra={
-                "AGENT_WORKER_DEVIN_DB": str(db),
-                "MOCK_ARGV": str(argv_file),
-                "MOCK_OUTDIR": str(outdir),
-                "MOCK_PROMPT_COPY": str(copy_file),
-            },
-            timeout=30,
-        )
+        with patch.object(devin, "DEVIN_POLL_INTERVAL", 0.02):
+            proc, outdir = self.run_cli(
+                "devin",
+                mock,
+                prompt="do devin",
+                outdir=outdir,
+                env_extra={
+                    "AGENT_WORKER_DEVIN_DB": str(db),
+                    "MOCK_ARGV": str(argv_file),
+                    "MOCK_OUTDIR": str(outdir),
+                    "MOCK_PROMPT_COPY": str(copy_file),
+                },
+                timeout=30,
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual((outdir / "out.md").read_bytes(), b"DB answer\nsecond line")
         self.assertEqual(self.read(outdir, "sid").strip(), "sess-devin")
@@ -2415,13 +2733,14 @@ class WorkerTests(unittest.TestCase):
                 conn.execute("INSERT INTO message_nodes VALUES (?,?,?,?)", ("tool", "user", sid, chat))
                 conn.commit()
                 if sid == "other":
-                    time.sleep(1.2)
+                    time.sleep(0.25)
             conn.close()
             print("stdout-only report", end="")
         """)
-        proc, outdir = self.run_cli(
-            "devin", mock, prompt="same prompt", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)},
-        )
+        with patch.object(devin, "DEVIN_POLL_INTERVAL", 0.05):
+            proc, outdir = self.run_cli(
+                "devin", mock, prompt="same prompt", env_extra={"AGENT_WORKER_DEVIN_DB": str(db)},
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "out.md"), "stdout-only report")
         self.assertFalse((outdir / "sid").exists())
@@ -2506,10 +2825,11 @@ class WorkerTests(unittest.TestCase):
             conn.close()
             print("locked ok", end="")
         """)
-        proc, outdir = self.run_cli(
-            "devin", mock, prompt="work", outdir=outdir,
-            env_extra={"AGENT_WORKER_DEVIN_DB": str(db), "MOCK_OUTDIR": str(outdir)},
-        )
+        with patch.object(devin, "DEVIN_POLL_INTERVAL", 0.02):
+            proc, outdir = self.run_cli(
+                "devin", mock, prompt="work", outdir=outdir,
+                env_extra={"AGENT_WORKER_DEVIN_DB": str(db), "MOCK_OUTDIR": str(outdir)},
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.read(outdir, "sid").strip(), "mine")
         self.assertIn("first.py", proc.stdout)
@@ -2666,7 +2986,8 @@ class WorkerTests(unittest.TestCase):
             sys.stdout.flush()
         """)
         start = time.monotonic()
-        proc, _ = self.run_cli("claude", mock, prompt="go", timeout=20)
+        with patch.object(runtime, "DRAIN_DEADLINE", 0.1), patch.object(runtime, "TERM_GRACE", 0.1):
+            proc, _ = self.run_cli("claude", mock, prompt="go", timeout=20)
         elapsed = time.monotonic() - start
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertLess(elapsed, 10.0)
@@ -3114,6 +3435,7 @@ class WorkerTests(unittest.TestCase):
                 tools_dir.mkdir(exist_ok=True)
                 for path in (mock, mock.with_suffix(".py")) if os.name == "nt" else (mock,):
                     path.rename(tools_dir / path.name)
+                self.register_mock_alias(tools_dir / mock.name, mock)
                 proc, outdir = self.run_cli(backend, f"./tools/{mock.name}", *args, prompt="go", cwd=self.dir)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual(self.read(outdir, "out.md"), "done")
@@ -3997,7 +4319,10 @@ class RunnerUnitTests(unittest.TestCase):
             self.assertNotIn("private error", raw)
 
     def test_threaded_execute_drains_after_leader_exit_and_runs_callbacks(self):
-        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "_SelectorPipe", runtime._ThreadedPipe):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(runtime, "_SelectorPipe", runtime._ThreadedPipe), \
+                patch.object(runtime, "DRAIN_DEADLINE", 0.15), \
+                patch.object(runtime, "TERM_GRACE", 0.1):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
             grandchild = "import time; time.sleep(12)"
             leader = (
@@ -4043,7 +4368,7 @@ class RunnerUnitTests(unittest.TestCase):
                 patch.object(runtime, "_ThreadedPipe", ObservedReader), \
                 patch.object(runtime, "_SelectorPipe", ObservedReader):
             start = time.monotonic()
-            self.assertEqual(runtime.probe_version("mock", timeout=1), "版本探测超时")
+            self.assertEqual(runtime.probe_version("mock", timeout=0.5), "版本探测超时")
             self.assertLess(time.monotonic() - start, 4)
         self.assertEqual(output.data.decode("utf-8").strip(), "leader exited")
         self.assertEqual(len(readers), 1)
@@ -4055,10 +4380,12 @@ class RunnerUnitTests(unittest.TestCase):
             "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout); "
             "print('leader done', flush=True)"
         )
-        with tempfile.TemporaryDirectory() as temp, patch.object(runtime, "DRAIN_DEADLINE", 4):
+        with tempfile.TemporaryDirectory() as temp, \
+                patch.object(runtime, "DRAIN_DEADLINE", 2), \
+                patch.object(runtime, "TERM_GRACE", 0.1):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False, timed_out=False)
             sink = runtime.RawSink()
-            rc = runtime.execute(ctx, [sys.executable, "-c", leader], sink=sink, timeout=1)
+            rc = runtime.execute(ctx, [sys.executable, "-c", leader], sink=sink, timeout=0.5)
             self.assertEqual(rc, 124, ctx.stderr_file.read_text(encoding="utf-8"))
             self.assertTrue(ctx.timed_out)
             self.assertIn(b"leader done", sink.data)
@@ -4097,10 +4424,11 @@ class RunnerUnitTests(unittest.TestCase):
 
             ctx2 = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr2.log", canceled=False, timed_out=False)
             start = time.monotonic()
-            rc2 = runtime.execute(
-                ctx2, [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"],
-                sink=runtime.RawSink(), timeout=0.3, select_timeout=0.05,
-            )
+            with patch.object(runtime, "TERM_GRACE", 0.15):
+                rc2 = runtime.execute(
+                    ctx2, [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"],
+                    sink=runtime.RawSink(), timeout=0.3, select_timeout=0.05,
+                )
             self.assertEqual(rc2, 124)
             self.assertTrue(ctx2.timed_out)
             self.assertLess(time.monotonic() - start, 4.0)

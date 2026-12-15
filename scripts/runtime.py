@@ -28,6 +28,7 @@ from scripts.reporting import ANSI_RE, Ctx, log_error, print_warning, write_priv
 
 CANCEL_GRACE = 5.0
 DRAIN_DEADLINE = 0.5
+TERM_GRACE = 1.0
 
 
 class LineSink:
@@ -607,7 +608,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                         killed = True
                     else:
                         _killpg(pgid, signal.SIGTERM)
-                        timeout_term_deadline = time.monotonic() + 1.0
+                        timeout_term_deadline = time.monotonic() + TERM_GRACE
 
                 exited = proc.poll() is not None
                 if exited and eof:
@@ -633,7 +634,7 @@ def execute(ctx: Ctx, cmd, *, cwd=None, feed_bytes=None, sink, tick=None, heartb
                     elif not killed:
                         # The leader may already be gone while a descendant is still running.
                         _killpg(pgid, signal.SIGTERM)
-                        grace_until = time.monotonic() + 1.0
+                        grace_until = time.monotonic() + TERM_GRACE
                         if deadline is not None:
                             grace_until = min(grace_until, deadline)
                         while not killed and time.monotonic() < (cancel_deadline or grace_until):
