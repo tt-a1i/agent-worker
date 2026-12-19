@@ -145,6 +145,8 @@ EOF
 
 ### Review-and-Fix
 
+By default, `--code-judgment auto` matches common English and Chinese code review and repair phrases within the first 512 characters after leading whitespace. The start line shows `code_judgment=on` when the runner adds guidance. Use `--code-judgment on` to ensure delivery or `off` to suppress it. Permissions are unchanged. Native Codex diff targets cannot take a prompt. To include guidance, use `--review --strict-read-only --code-judgment on` and describe the diff scope in the prompt.
+
 After single-branch implementation, hand the branch to a different backend using its standard model at `-e medium` (save flagship models and `-e high` for architecture, high-risk, or pre-release changes) in normal writable mode.
 
 Follow unexpected leads. Check how the behavior is triggered, who is affected, and which requirement or invariant applies. When a test reproduces the behavior, verify the basis for its expectation.

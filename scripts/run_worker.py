@@ -44,6 +44,26 @@ READ_ONLY_REVIEW_EN = (
 )
 
 
+# --review also covers brainstorming and operations. Match likely coding briefs
+# near the start of a prompt and allow explicit routing.
+CODE_TASK = re.compile(
+    r"代码审查|代码评审|(?:审查|评审|review)\s*(?:一下)?(?:这个|这次|本次|当前|这段)?\s*(?:代码|改动|变更|分支|提交|补丁|PR|diff)"
+    r"|修复|修(?:一下|好)?\s*(?:这个|该)?\s*(?:bug|缺陷|回归)"
+    r"|\b(?:code[ -]review|review(?:ing)? (?:the |this |my |current |these )*(?:code|diff|pr|pull request|patch|branch|changes|commit)\b"
+    r"|fix(?:ing)?|debug(?:ging)?)\b",
+    re.IGNORECASE,
+)
+CODE_GUIDANCE = (
+    "审查或修复代码时，可以追查意外发现。核实触发条件、预期行为和用户影响，权衡修复复杂度、长期维护成本和回归风险。"
+    "低频但后果严重的问题也值得重视。收益有限时可以建议暂不修复并说明原因。遵守原有任务范围和权限。"
+)
+CODE_GUIDANCE_EN = (
+    "When reviewing or fixing code, follow unexpected leads. Check triggers, expected behavior and user impact. "
+    "Weigh harm, including rare severe failures, against complexity, maintenance cost and regression risk. "
+    "Explain when leaving a defect alone is reasonable. Respect the original scope and permissions."
+)
+
+
 def positive_seconds(raw: str) -> float:
     value = float(raw)
     if not math.isfinite(value) or value <= 0:
@@ -56,6 +76,8 @@ def build_parser() -> argparse.ArgumentParser:
         description=f"Run a local coding CLI ({'/'.join(BACKENDS)}) with live progress and isolated logs."
     )
     ap.add_argument("backend", nargs="?", choices=BACKENDS, help="Worker backend to run or diagnose")
+    ap.add_argument("--code-judgment", choices=("auto", "on", "off"), default="auto",
+                    help="Append code review and repair guidance to custom prompts (default: auto)")
     ap.add_argument("--doctor", action="store_true", help="Check configuration and CLI versions without running a task")
     ap.add_argument("-C", "-w", "--cd", "--cwd", dest="repo", default=".", help="Target repository / working directory")
     ap.add_argument("-d", "--out-dir", default="", help="Output directory (defaults to a new directory in the system temp folder)")
@@ -164,6 +186,8 @@ def main() -> int:
         ap.error("--fork requires a non-empty session ID")
 
     fixed_review_target = args.base is not None or args.commit is not None or args.uncommitted
+    if fixed_review_target and args.code_judgment == "on":
+        ap.error("Native Codex targets do not accept guidance. Use --review with a custom diff prompt.")
     if fixed_review_target and args.backend != "codex":
         ap.error("--base/--commit/--uncommitted are only supported by the codex backend; pass a read-only git diff prompt via stdin instead")
     if (args.resume is not None or args.fork is not None) and fixed_review_target:
@@ -216,9 +240,15 @@ def main() -> int:
         ap.error(str(exc))
     ctx.prompt = prompt_text
     ctx.uses_cjk = bool(CJK_RE.search(prompt_text))
+    judgment = args.code_judgment == "on" or (
+        args.code_judgment == "auto" and bool(CODE_TASK.search(prompt_text.lstrip()[:512]))
+    )
+    if judgment:
+        guidance = CODE_GUIDANCE if ctx.uses_cjk else CODE_GUIDANCE_EN
+        ctx.prompt = f"{ctx.prompt.rstrip()}\n\n{guidance}\n"
     if is_review and not fixed_review_target and prompt_text.strip():
         review_notice = READ_ONLY_REVIEW if ctx.uses_cjk else READ_ONLY_REVIEW_EN
-        ctx.prompt = f"{prompt_text.rstrip()}\n\n{review_notice}\n"
+        ctx.prompt = f"{ctx.prompt.rstrip()}\n\n{review_notice}\n"
     ui = UI(args.thinking)
 
     if not os.path.isdir(ctx.repo):
@@ -250,6 +280,8 @@ def main() -> int:
         start += f" mode={ctx.mode}"
     if ctx.review_protection:
         start += f" protection={ctx.review_protection}"
+    if judgment:
+        start += " code_judgment=on"
     if args.strict_read_only:
         start += " strict=true"
     if args.ephemeral:
