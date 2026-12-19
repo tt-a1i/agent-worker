@@ -55,15 +55,21 @@ TASK
 
 Default instructions for **all** runs forbid unrequested `git commit`/`git push`, credential reads/edits, unrequested dependency installs, and in-repo report files. Heartbeat `[hb]` lines back off from 40s → 80s → 120s during silence and reset on progress.
 
+## Code review judgment
+
+- **Investigate broadly.** Encourage unexpected findings. Check the trigger, the user's actual exposure, and the requirement or invariant at stake. A reproduction shows what happens. Check whether the expected behavior in the test is justified.
+- **Decide what merits a change.** Weigh likely harm against implementation cost, ongoing maintenance, and regression risk. Rare data loss or security failures can warrant immediate attention. A minor edge case that requires a new subsystem may warrant leaving the code unchanged. Surface scope changes for a decision and respect the original write permissions.
+- **Reassess after fixes.** Verify affected behavior and inspect the diff. Continue when another pass could resolve a material uncertainty, especially if fixes expose a broader problem. When required checks pass, no blockers remain, and further review is unlikely to change the decision, stop even if suggestions remain. Flag unresolved risks and missing verification.
+
 ## Review-and-Fix
 
-For a high-risk branch with remaining uncertainty, run one fresh writable pass (preferably a different backend):
+For a high-risk branch with remaining uncertainty, consider a fresh writable review (preferably a different backend). Include the trade-off in the worker brief:
 
 ```bash
-python3 "$runner" claude -C "$repo" 'Review the branch against main for real regressions. Fix confirmed defects and add regression tests with minimal changes. Run affected checks and report findings, commands run, and unresolved questions. Skip style-only edits.'
+python3 "$runner" claude -C "$repo" 'Review the branch against main. Follow important leads even if unexpected. Weigh user impact against maintenance and regression costs. Fix worthwhile in-scope defects with targeted tests. Run affected checks. Report blockers, important deferred findings and uncertainties separately.'
 ```
 
-Stop after one clean pass and inspect `git status --short` and `git diff HEAD`.
+Inspect `git status --short` and `git diff HEAD` before accepting the result.
 
 ## Read-only `--review` & `--resume` / `--fork`
 
@@ -77,7 +83,7 @@ python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 **`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; `--fork` is unsupported on Devin, MiniMax, and Antigravity; use `--ephemeral` for one-off runs where supported (never with `--resume`/`--fork`).
 
 ```bash
-python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the confirmed issue and rerun affected checks.'
+python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the accepted issue and rerun affected checks. Investigate any significant new risks and flag decisions outside scope.'
 ```
 
 After a long run or timeout, inspect the checkout, `result.json`, and `failure.md` first, then start a fresh session with a concise handoff and omit `--timeout`. See [recovery and configuration](references/backends.md#recovery-and-configuration) before retrying.

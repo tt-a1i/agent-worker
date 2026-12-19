@@ -145,7 +145,13 @@ EOF
 
 ### Review-and-Fix
 
-After single-branch implementation, hand the branch to a different backend using its standard model at `-e medium` (save flagship models and `-e high` for architecture, high-risk, or pre-release changes) in normal writable mode. Ask it to keep diffs minimal, focus on real correctness, security, regression, missing-test, and repository-check issues, fix confirmed bugs in place, and run one affected check pass on the default toolchain (leaving multi-version/OS matrices to CI), while skipping low-probability theoretical edge cases, unrelated refactors, and style nits. Have it report requirement or architecture ambiguities and large out-of-scope changes; pass the review directly when there are no findings. Stop after **one pass by default** once checks pass and the diff looks clean instead of bouncing across multi-round review/fix loops.
+After single-branch implementation, hand the branch to a different backend using its standard model at `-e medium` (save flagship models and `-e high` for architecture, high-risk, or pre-release changes) in normal writable mode.
+
+Follow unexpected leads. Check how the behavior is triggered, who is affected, and which requirement or invariant applies. When a test reproduces the behavior, verify the basis for its expectation.
+
+Weigh user impact against implementation complexity, ongoing maintenance, and regression risk. Rare data loss may deserve urgent action. Maintaining a new parser to cover a rare input with little impact may justify leaving the code unchanged. Explain the trade-off, surface decisions about expanding support, and respect existing write permissions.
+
+After fixes, run affected checks on the default toolchain and inspect the diff. Leave multi-version and cross-platform matrices to CI. Continue if new evidence suggests a broader problem. Stop when required checks pass, no blockers remain, and another pass is unlikely to change the decision, even if suggestions remain. Report residual risks and verification gaps.
 
 ### Read-only investigation and review
 
@@ -169,7 +175,7 @@ python3 scripts/run_worker.py codex -C "$repo" --strict-read-only --base main
 
 # Custom review prompt
 python3 scripts/run_worker.py qoder -C "$repo" --review <<'EOF'
-Inspect `git diff main...HEAD` and report real bugs, regressions, and missing edge cases.
+Inspect `git diff main...HEAD`. Explain triggers, expected behavior and user impact. Pursue significant new leads and distinguish blockers from suggestions.
 EOF
 ```
 
