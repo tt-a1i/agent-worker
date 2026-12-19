@@ -49,7 +49,7 @@ Set `runner` to `scripts/run_worker.py` under this skill and `repo` to the check
 
 ```bash
 python3 "$runner" codex -C "$repo" <<'TASK'
-Fix old tags reappearing after the second save. Reproduce with pytest tests/test_tags.py -k save_twice. Preserve the legacy format. Report what changed, commands run, and anything left unverified.
+Fix old tags reappearing after the second save. Reproduce with pytest tests/test_tags.py -k save_twice. Preserve the legacy format. Weigh any broader changes against user impact and maintenance cost. Report what changed, commands run, and anything left unverified.
 TASK
 ```
 
@@ -57,7 +57,7 @@ Default instructions for **all** runs forbid unrequested `git commit`/`git push`
 
 ## Code review judgment
 
-For custom code reviews and fixes (including resume), pass `--code-judgment on` to guarantee the runner appends the guidance below. For unrelated discussions use `--code-judgment off` if needed. The default `auto` matches common Chinese and English phrases in the first 512 characters after leading whitespace. Look for `code_judgment=on` in the start line. This does not grant write access. For native Codex diff targets, use a custom `--review --strict-read-only --code-judgment on` with the diff scope in the prompt when guidance is required.
+When delegating code reviews or fixes, put the relevant principles below directly in the worker prompt, including on resume when needed. Tailor them to the task and leave unrelated discussions free of review instructions. The runner does not add these principles. For a read-only Codex diff review that needs a brief, use `--review --strict-read-only` and describe the diff in the prompt.
 
 - **Investigate broadly.** Encourage unexpected findings. Check the trigger, the user's actual exposure, and the requirement or invariant at stake. A reproduction shows what happens. Check whether the expected behavior in the test is justified.
 - **Decide what merits a change.** Weigh likely harm against implementation cost, ongoing maintenance, and regression risk. Rare data loss or security failures can warrant immediate attention. A minor edge case that requires a new subsystem may warrant leaving the code unchanged. Surface scope changes for a decision and respect the original write permissions.
@@ -68,7 +68,7 @@ For custom code reviews and fixes (including resume), pass `--code-judgment on` 
 For a high-risk branch with remaining uncertainty, consider a fresh writable review (preferably a different backend). Include the trade-off in the worker brief:
 
 ```bash
-python3 "$runner" claude -C "$repo" --code-judgment on 'Review the branch against main. Fix worthwhile in-scope defects with targeted tests. Run affected checks. Report blockers, important deferred findings and uncertainties separately.'
+python3 "$runner" claude -C "$repo" 'Review the branch against main. Follow important leads even if unexpected. Weigh user impact against maintenance and regression costs. Fix worthwhile in-scope defects with targeted tests. Run affected checks. Report blockers, important deferred findings and uncertainties separately.'
 ```
 
 Inspect `git status --short` and `git diff HEAD` before accepting the result.
@@ -78,6 +78,7 @@ Inspect `git status --short` and `git diff HEAD` before accepting the result.
 Use `--review` for read-only investigations, open discussions, plan critiques, and code reviews (`protection=prompt`, full tool/network access). Add `--strict-read-only` only when OS/tool isolation is required (Codex read-only offline sandbox; Pi read-only offline tools; rejects in-repo `-d`/`-o`). Codex native diff targets (`--base`, `--commit`, `--uncommitted`, no prompt) always enforce the read-only sandbox and external output paths.
 
 ```bash
+python3 "$runner" codex -C "$repo" --review 'Review the diff against main. Follow unexpected leads. Explain who is affected and when. Weigh the harm against maintenance and regression risks, including when deferring a fix makes sense.'
 python3 "$runner" codex -C "$repo" --review 'Investigate staging auth_timeout errors between 00:45-01:15 on staging-host-1 (build abc1234, runs #101/#102). Use authorized read-only APIs, host logs, and repo source. Separate confirmed findings, inferences, unknowns, and next checks.'
 python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 ```
@@ -85,7 +86,7 @@ python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 **`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; `--fork` is unsupported on Devin, MiniMax, and Antigravity; use `--ephemeral` for one-off runs where supported (never with `--resume`/`--fork`).
 
 ```bash
-python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" --code-judgment on 'Lift the previous read-only restriction. Fix the accepted issue and rerun affected checks. Investigate any significant new risks and flag decisions outside scope.'
+python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the accepted issue and rerun affected checks. For new findings, weigh user impact against maintenance and regression risk. Flag decisions outside scope.'
 ```
 
 After a long run or timeout, inspect the checkout, `result.json`, and `failure.md` first, then start a fresh session with a concise handoff and omit `--timeout`. See [recovery and configuration](references/backends.md#recovery-and-configuration) before retrying.

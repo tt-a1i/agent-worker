@@ -797,7 +797,6 @@ class WorkerTests(unittest.TestCase):
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
                 for text in ("please review", review_hint_en, "Do not create, modify, or delete", "snapshots, or temporary artifacts"):
                     self.assertIn(text, prompt)
-                self.assertNotIn(run_worker.CODE_GUIDANCE_EN, prompt)
                 self.assertIn(write_boundary_en, prompt + " ".join(argv))
                 self.assertNotIn(write_boundary_zh, prompt + " ".join(argv))
                 if backend in ("codex", "claude", "qoder", "minimax"):
@@ -812,7 +811,6 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(self.read(resumed, "sid").strip(), sid)
                 prompt = prompt_file.read_text(encoding="utf-8")
                 argv = json.loads(argv_file.read_text(encoding="utf-8"))
-                self.assertEqual(prompt.count(run_worker.CODE_GUIDANCE), 1)
                 self.assertIn(fix, prompt)
                 self.assertNotIn(review_hint_en, prompt + " ".join(argv))
                 self.assertIn(write_boundary_zh, prompt + " ".join(argv))
@@ -828,33 +826,6 @@ class WorkerTests(unittest.TestCase):
                 if backend in ("claude", "qoder", "minimax"):
                     self.assertNotIn(progress_hint_zh, prompt)
                     self.assertEqual(sum(arg.count(progress_hint_zh) for arg in argv), 1)
-
-    def test_code_judgment_routing(self):
-        mock = self.write_mock("codex", """
-            with open(os.environ["COPY"], "w", encoding="utf-8") as out:
-                out.write(sys.stdin.read())
-            print(json.dumps({"type":"item.completed","item":{"type":"agent_message","text":"ok"}}))
-        """)
-        copy = self.dir / "input.txt"
-        for mode, task, enabled in [
-            ("auto", "Review this PR", True),
-            ("auto", "Review this product plan", False),
-            ("auto", "讨论下一版产品设计", False),
-            ("on", "Inspect this", True),
-            ("off", "Review this PR", False),
-        ]:
-            with self.subTest(mode=mode, task=task):
-                proc, _ = self.run_cli("codex", mock, "--review", "--code-judgment", mode,
-                                       prompt=task, env_extra={"COPY": str(copy)})
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                prompt = copy.read_text(encoding="utf-8")
-                self.assertEqual("code_judgment=on" in proc.stdout, enabled)
-                self.assertEqual("maintenance cost" in prompt or "维护成本" in prompt, enabled)
-                self.assertIn(run_worker.READ_ONLY_REVIEW if "讨论" in task else run_worker.READ_ONLY_REVIEW_EN, prompt)
-
-        proc, _ = self.run_cli("codex", mock, "--uncommitted", "--code-judgment", "on", prompt="")
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("Native Codex targets", proc.stderr)
 
     def test_initial_write_and_review_match_prompt_language(self):
         for backend in ("codex", "qoder", "kimi", "minimax"):
@@ -889,21 +860,18 @@ class WorkerTests(unittest.TestCase):
             proc, _ = self.run_cli(backend, mock, prompt="fix the parser bug", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
-            self.assertEqual(prompt_file.read_text(encoding="utf-8").count(run_worker.CODE_GUIDANCE_EN), 1)
             self.assertIn("do not run git commit or git push", combined)
             self.assertNotIn("不要执行 git commit 或 git push", combined)
             # Initial Chinese write run gets Chinese guardrails.
             proc, _ = self.run_cli(backend, mock, prompt="修复解析器问题", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
-            self.assertEqual(prompt_file.read_text(encoding="utf-8").count(run_worker.CODE_GUIDANCE), 1)
             self.assertIn("不要执行 git commit 或 git push", combined)
             self.assertNotIn("do not run git commit or git push", combined)
             # Chinese read-only review gets Chinese review notice and common safety guardrails.
             proc, _ = self.run_cli(backend, mock, "--review", prompt="请审查这个改动", env_extra=env)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             combined = prompt_file.read_text(encoding="utf-8") + " " + " ".join(json.loads(argv_file.read_text(encoding="utf-8")))
-            self.assertEqual(prompt_file.read_text(encoding="utf-8").count(run_worker.CODE_GUIDANCE), 1)
             self.assertIn("这是只读审查。", combined)
             self.assertIn("不要执行 git commit 或 git push", combined)
             self.assertNotIn("do not run git commit or git push", combined)
