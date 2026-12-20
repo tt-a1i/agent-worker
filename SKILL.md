@@ -3,9 +3,9 @@ name: agent-worker
 description: >-
   Delegate repository implementation, debugging, plan/architecture critique, or
   independent cross-model code review to local coding agents (`codex`, `claude`,
-  `qoder`, `kimi`, `devin`, `minimax`, `pi`, `opencode`, `agy`) from any host agent (Claude Code, Codex,
+  `qoder`, `kimi`, `devin`, `minimax`, `pi`, `opencode`, `agy`, `dsh`) from any host agent (Claude Code, Codex,
   Antigravity, Cursor, etc.). Use when the user asks to delegate to
-  Codex/Claude/Qoder/Kimi/Devin/MiniMax/Pi/OpenCode/Antigravity or when a task materially benefits from an
+  Codex/Claude/Qoder/Kimi/Devin/MiniMax/Pi/OpenCode/Antigravity/dsh-TUI or when a task materially benefits from an
   autonomous edit-verify loop, parallel read-only reviews, or a fresh
   second-opinion critique of a design plan or diff.
 ---
@@ -32,6 +32,7 @@ Delegate when an edit-test loop, independent investigation, or critique resolves
 | MiniMax | mcode default, medium | mcode default, high | Frontend/UI design & polish |
 | Devin | `swe-2-1-high` | same | Heavy backend implementation & deep audits (no `-e`) |
 | Antigravity (`agy`) | `gemini-4-neon-high` | same | General coding, debugging & reviews (no `--fork`/`--ephemeral`) |
+| dsh-TUI (`dsh`) | DSH default model | same (`--permission-mode read-only`) | General coding & reviews (`-e` needs `-m provider/model`; no `--fork`/`--ephemeral`) |
 | Kimi, Pi, OpenCode | local defaults | same | General/second-opinion (`OpenCode --review` uses `--agent plan`) |
 
 Check [backend options and session support](references/backends.md) for flags, isolation, and recovery. Run `--doctor [backend]` to inspect local config and CLI versions (zero model cost).
@@ -83,7 +84,7 @@ python3 "$runner" codex -C "$repo" --review 'Investigate staging auth_timeout er
 python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 ```
 
-**`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; `--fork` is unsupported on Devin, MiniMax, and Antigravity; use `--ephemeral` for one-off runs where supported (never with `--resume`/`--fork`).
+**`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; `--fork` is unsupported on Devin, MiniMax, Antigravity, and dsh-TUI; use `--ephemeral` for one-off runs where supported (never with `--resume`/`--fork`).
 
 ```bash
 python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the accepted issue and rerun affected checks. For new findings, weigh user impact against maintenance and regression risk. Flag decisions outside scope.'

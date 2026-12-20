@@ -4,7 +4,7 @@
 
 # agent-worker
 
-**让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `kimi` / `devin` / `minimax` / `pi` / `opencode` / `agy` 作为受控后台 Worker 与交叉审查员。**
+**让任意宿主 AI Agent（Claude Code、Codex、Antigravity、Cursor 等）统一调度本机 `codex` / `claude` / `qoder` / `kimi` / `devin` / `minimax` / `pi` / `opencode` / `agy` / `dsh` 作为受控后台 Worker 与交叉审查员。**
 
 *统一 CLI 入口 · 实时可读进度流 · 原始日志隔离、宿主上下文精简 · 进程组级干净回收 · 零第三方依赖*
 
@@ -50,10 +50,10 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 
 ## 特性
 
-- **统一入口**：`scripts/run_worker.py <backend> ...`，九个后端共享同一套参数与输出约定。
+- **统一入口**：`scripts/run_worker.py <backend> ...`，十个后端共享同一套参数与输出约定。
 - **实时进度**：用 `[note]`、`[thought]`、`[edit]`、`[test]`、`[agent]` 和 `[hb]` 标记说明、推理预览、文件改动、测试、子代理和心跳。
 - **原始日志隔离、宿主上下文精简**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
-- **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin / MiniMax / AGY 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
+- **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin / MiniMax / AGY / DSH 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
 - **隔离运行（部分后端）**。`codex`、`claude` 和 `qoder` 默认跳过用户全局配置并保留登录态。Codex 检测到自定义 provider 或中转地址时会自动保留用户配置。
 - **进程树清理**：macOS 和 Linux 使用 POSIX 进程组，Windows 必须成功将进程加入 Job Object 才会启动。取消后最多等待 5 秒，收到第二次信号时会立即强制退出。
 - **UTF-8 流式输出**：保留跨读取分块的多字节字符和文件末尾没有换行的内容，Windows 终端输出也使用 UTF-8。
@@ -73,6 +73,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
   - `pi`（Pi Coding Agent，已验证 v1.8.0）
   - `opencode`（OpenCode CLI，已验证 v2.4.6。也可通过 `AGENT_WORKER_OPENCODE_BIN` 指定路径）
   - `agy`（Google Antigravity CLI，已验证 v1.5.30。也可通过 `AGENT_WORKER_AGY_BIN` 指定路径）
+  - `dsh-tui`（dsh-TUI，需配合 `@deepseek-ai/dsh`；已验证 `dsh-tui run` + DSH `0.2.1-rc.5` 及原生回退 + DSH `0.2.2-rc.1`。也可通过 `AGENT_WORKER_DSH_BIN` 指定路径）
 - 在 `PATH` 和常见安装位置查找可执行文件，包括 Windows 上由 npm 安装的批处理脚本。也可用对应后端的环境变量指定路径。
 
 ## 快速开始
@@ -108,6 +109,7 @@ py -3 .\agent-worker\scripts\run_worker.py codex -C 'C:\path\to\repo' '复现失
 | `pi` | 省略 `-m` 和 `-e` 时，由 Pi 选择模型和推理力度 | 沿用日常默认值，可用 `-m provider/id[:thinking]` 和 `-e` 覆盖 |
 | `opencode` | 省略 `-m` 和 `-e` 时，由 OpenCode 选择模型和 variant | 沿用日常默认值，可用 `-m provider/model[#variant]` 覆盖 |
 | `agy` | `gemini-4-neon-high`（仅传 `-e <level>` 时自动切为 `gemini-4-neon` + `--effort`） | `gemini-4-neon-high`（或显式传 `-m <slug>`） |
+| `dsh` | 省略 `-m` 和 `-e` 时使用 DSH `agent-default-model` | 沿用日常默认值，可用 `-m provider/model` 和 `-e`（需配合 `-m`）覆盖 |
 
 Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultrafast`（且 `ultrafast` 仅部分模型如 `gpt-6.2-sol` 支持），除非用户明确要求。运行器默认**不设硬超时**，通常应省略 `--timeout` 让任务自然跑完（需要关注进度时用宿主后台通知巡检即可），避免紧超时在收尾阶段打断正在执行的 worker。
 
@@ -124,12 +126,15 @@ Codex 的 `service_tier` 默认保持 `default`，不建议使用 `fast`/`ultraf
 | `pi` | ✅ `--no-session` | ✅ 自动解析新会话 ID | ❌ 沿用用户配置 | ❌ |
 | `opencode` | ✅ `--archived`（保留归档） | ✅ 记录新的 `sessionID` | ❌ 沿用用户配置 | ❌ |
 | `agy` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
+| `dsh` | ❌ | ❌ | ❌ 沿用用户配置 | ❌ |
 
 Pi 的 `-e` 映射到 Pi CLI 的 `--thinking`，支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。运行器的 `--thinking <auto|on|off>` 控制进度中的推理预览。Pi 的 `--resume` 和 `--fork` 接受会话 ID 或 JSONL 路径。按路径续跑时，文件必须有有效的会话头，且其中的工作目录必须与 `-C` 一致。跨目录时用 `--fork` 创建分支会话。省略 `--review` 续跑或分叉时，运行器会恢复 Pi 的读、写、编辑和 shell 工具。
 
 OpenCode 将 `-m provider/model -e <effort>` 合并为 `--model provider/model#<effort>`。`-e` 支持 `low`、`medium`、`high`、`xhigh` 和 `max`，必须配合显式的 `-m` 使用，且模型参数中不能已有 `#variant`。运行器通过标准输入传递提示词，以 `--auto` 自动批准未被显式拒绝的权限，并在 `--thinking off` 以外的模式请求推理事件。
 
-`--ephemeral` 与 `--resume`/`--fork` 互斥，且不会写入 `sid`。OpenCode 将会话归档并从默认列表隐藏，归档仍保存在 OpenCode 中。`kimi`/`devin`/`minimax`/`agy` 会在启动前拒绝此选项。Devin 从 `sessions.db` 读取事件，优先保存已确认会话主链中本轮的最终答复。数据库不可用、本轮归属不清或缺少最终文本时，改用清理过 ANSI 控制序列的 stdout，并记录原因。
+dsh（dsh-TUI）的 `-m` 须为 `provider/model`（按首个 `/` 拆分，支持 `openrouter/anthropic/claude` 这类多段模型 ID）。`-e` 支持 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`，必须配合 `-m` 使用；运行器通过临时 `--patch` 覆盖 `agent-default-model`，运行结束后删除（模型未声明 `reasoningEfforts` 时 DSH 会报 `UNSUPPORTED_REASONING_EFFORT`）。`dsh-tui run` 目前仅验证 DSH `0.2.0-rc.2` 和 `0.2.1-rc.2`–`0.2.1-rc.5`；遇到未验证的运行时（如 `0.2.2+` / `0.3.0`）会在任务开始前以 `ADAPTER_UNAVAILABLE` 退出，运行器自动回退到原生 `dsh --profile headless`；与 MiniMax 重试一样，`events.jsonl` 和 `stderr.log` 保留两次尝试的记录。`--review` 使用 `--permission-mode read-only`（`protection=prompt`，不支持 `--strict-read-only`）。`--resume <sid>` 仅支持同一物理工作目录下无 agent preset 或子代理来源的根会话（TUI 默认 `standard` preset 创建的会话无法无头续跑）。
+
+`--ephemeral` 与 `--resume`/`--fork` 互斥，且不会写入 `sid`。OpenCode 将会话归档并从默认列表隐藏，归档仍保存在 OpenCode 中。`kimi`/`devin`/`minimax`/`agy`/`dsh` 会在启动前拒绝此选项。Devin 从 `sessions.db` 读取事件，优先保存已确认会话主链中本轮的最终答复。数据库不可用、本轮归属不清或缺少最终文本时，改用清理过 ANSI 控制序列的 stdout，并记录原因。
 
 Claude 和 Qoder 通过 `--setting-sources project,local --strict-mcp-config` 保留项目和本地设置，禁用未配置的 MCP 服务器。
 
@@ -161,7 +166,7 @@ EOF
 
 | 级别 | 触发方式与后端 | 保障范围 |
 | --- | --- | --- |
-| `prompt` | 所有后端的普通自定义 `--review` | 保留完整工具/网络能力，依赖提示词（OpenCode 附带 `--agent plan`）约束只读，仍存在工具写入能力 |
+| `prompt` | 所有后端的普通自定义 `--review` | 保留完整工具/网络能力，依赖提示词（OpenCode 附带 `--agent plan`，dsh 附带 `--permission-mode read-only`）约束只读，仍存在工具写入能力 |
 | `sandbox` | Codex + `--strict-read-only`，或 Codex 原生目标（`--base`/`--commit`/`--uncommitted`） | 使用 `--sandbox read-only -c approval_policy=never`，强制文件系统只读与网络受限，并要求输出在仓库外 |
 | `tools` | Pi + `--strict-read-only` | 只开放 `read`、`grep`、`find` 和 `ls`，离线并禁用扩展与 MCP，执行启动写入预检，并要求输出在仓库外 |
 
@@ -214,7 +219,7 @@ EOF
 | `sid` | 已确认的会话 ID，用于 `--resume`/`--fork`。Pi 只在找到磁盘会话文件后写入，按路径续跑时保存规范绝对路径。 |
 | `exit` | 最终退出码 |
 
-九个后端都必须正常结束、没有未恢复的结构化错误，且已保存本轮非空最终报告，才会返回 `0`。只有进度、工具调用或推理内容时不能作为最终报告。续跑时请以本轮经确认的 `sid` 文件为准，传入或预生成的 ID 本身不能证明会话存在。
+十个后端都必须正常结束、没有未恢复的结构化错误，且已保存本轮非空最终报告，才会返回 `0`。只有进度、工具调用或推理内容时不能作为最终报告。续跑时请以本轮经确认的 `sid` 文件为准，传入或预生成的 ID 本身不能证明会话存在。
 
 运行器在收尾时写入 `result.json`。参数校验失败或 `--doctor` 不生成运行记录。文件包含 `backend`、`mode`（`exec`、`review`、`resume`、`fork`）、`effort`、`review_protection`（非评审时为 `null`）、`status`（`success`、`failed`、`timeout`、`canceled`）、`exit_code`、`failure_kind`、`steps`、`elapsed_seconds`、`work_started`、`session_confirmed`、`report_complete` 和 `report_source`。例如 Devin 的来源为 `sqlite` 或 `stdout`，缺少最终答复时可通过 `failure_kind=missing_report` 识别。判断超时请看 `status`，后端自身也可能返回 `124`。
 
@@ -228,7 +233,7 @@ MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误�
 
 ## 环境变量与本地配置
 
-显式指定 `--ignore-user-config` 仅适用于 Codex、Claude 和 Qoder。`--skip-git-repo-check` 仅适用于 Codex。Kimi 和 Devin 不支持 `-e`。这些不支持的组合会在启动前报错。
+显式指定 `--ignore-user-config` 仅适用于 Codex、Claude 和 Qoder。`--skip-git-repo-check` 仅适用于 Codex。Kimi 和 Devin 不支持 `-e`，dsh 的 `-e` 需配合 `-m provider/model` 使用。这些不支持的组合会在启动前报错。
 
 运行 `python3 scripts/run_worker.py --doctor` 检查本机配置、CLI 路径与版本，以及 Codex provider 检测结果。加上后端名（如 `--doctor codex`）可单独检查。自检还会列出当前检测到的嵌套宿主变量名，无需提示词或模型调用。
 
@@ -243,7 +248,7 @@ MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误�
 | `AGENT_WORKER_<BACKEND>_BIN` | 覆盖后端可执行文件路径，如 `AGENT_WORKER_CODEX_BIN` |
 | `AGENT_WORKER_DEVIN_DB` | 覆盖 Devin 会话数据库路径（默认 `~/.local/share/devin/cli/sessions.db`） |
 
-单次运行可用 `--include-user-config` 保留用户配置，或用 `--ignore-user-config` 强制隔离。这两个选项互斥，优先级高于环境变量和配置文件。配置文件中，`"include_user_config": true` 保留所有后端的用户配置，`false` 强制隔离并关闭自动检测，`["codex", "claude"]` 为列出的后端保留用户配置。未列出的 Codex 仍可触发自动检测。Kimi、Devin、MiniMax、Pi、OpenCode 和 Antigravity 始终保留用户配置。Pi 保留 `PI_CODING_AGENT_DIR` 和 `PI_CODING_AGENT_SESSION_DIR`，并清理由父 Pi 会话注入的会话和模型变量。Antigravity 清理父会话注入的 `ANTIGRAVITY_AGENT`、`ANTIGRAVITY_CONVERSATION_ID`、`ANTIGRAVITY_TRAJECTORY_ID`、`ANTIGRAVITY_PROJECT_ID` 和 `ANTIGRAVITY_SOURCE_METADATA`。
+单次运行可用 `--include-user-config` 保留用户配置，或用 `--ignore-user-config` 强制隔离。这两个选项互斥，优先级高于环境变量和配置文件。配置文件中，`"include_user_config": true` 保留所有后端的用户配置，`false` 强制隔离并关闭自动检测，`["codex", "claude"]` 为列出的后端保留用户配置。未列出的 Codex 仍可触发自动检测。Kimi、Devin、MiniMax、Pi、OpenCode、Antigravity 和 dsh 始终保留用户配置。Pi 保留 `PI_CODING_AGENT_DIR` 和 `PI_CODING_AGENT_SESSION_DIR`，并清理由父 Pi 会话注入的会话和模型变量。Antigravity 清理父会话注入的 `ANTIGRAVITY_AGENT`、`ANTIGRAVITY_CONVERSATION_ID`、`ANTIGRAVITY_TRAJECTORY_ID`、`ANTIGRAVITY_PROJECT_ID` 和 `ANTIGRAVITY_SOURCE_METADATA`。dsh 清理父会话注入的 `DSH_SESSION_ID`、`DSH_PTY_SESSION_ID`、`DSH_SHELL`、`DSH_PROFILE`、`DSH_PROFILE_DIR`、`DSH_TUI_RESUME_SESSION`、`DSH_TUI_BACKEND`、`DSH_TUI_PRESET`、`DSH_TUI_PROFILE`、`DSH_TUI_WORKSPACE_TARGET` 和 `DSH_TUI_RESTART_CHILD`，保留 `DSH_HOME` 和 `DSH_TUI_CLI_DSH_BIN`。
 
 当没有显式设置 Codex 的配置模式时，运行器检查 `$CODEX_HOME/config.toml`（默认 `~/.codex/config.toml`）。顶层 `profile` 选中的 `[profiles.<name>]` 可以覆盖顶层的 `model_provider` 和 `openai_base_url`。生效配置若指定非 `openai` 的 provider、非空 `openai_base_url`，或在 `[model_providers.openai]` 中覆盖 `base_url`、`env_key` 等设置，运行器会提示已自动保留用户配置，并继续显式设置推理力度、服务档位和简洁推理摘要。
 
@@ -270,7 +275,7 @@ agent-worker/
 │   ├── config.py            # 后端能力、可执行文件与配置检测
 │   ├── runtime.py           # 子进程、信号与管道
 │   ├── reporting.py         # 进度、运行记录与报告验收
-│   └── backends/            # 八个适配模块，Claude 与 Qoder 共用一个
+│   └── backends/            # 九个适配模块，Claude 与 Qoder 共用一个
 ├── tests/
 │   └── test_run_worker.py   # 端到端单元测试
 ├── README.md
