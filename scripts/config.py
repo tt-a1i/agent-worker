@@ -38,6 +38,7 @@ BACKEND_SPECS = {
     "pi": BackendSpec("Pi", "pi", "tools"),
     "opencode": BackendSpec("OpenCode", "opencode"),
     "agy": BackendSpec("Antigravity", "agy", supports_fork=False, supports_ephemeral=False),
+    "dsh": BackendSpec("dsh-TUI", "dsh-tui", supports_fork=False, supports_ephemeral=False),
 }
 BACKENDS = tuple(BACKEND_SPECS)
 ISOLATED_BACKENDS = tuple(name for name, spec in BACKEND_SPECS.items() if spec.supports_isolation)
@@ -53,6 +54,19 @@ NESTED_HOST_ENV = {
         "ANTIGRAVITY_TRAJECTORY_ID",
         "ANTIGRAVITY_PROJECT_ID",
         "ANTIGRAVITY_SOURCE_METADATA",
+    ),
+    "dsh": (
+        "DSH_SESSION_ID",
+        "DSH_PTY_SESSION_ID",
+        "DSH_SHELL",
+        "DSH_PROFILE",
+        "DSH_PROFILE_DIR",
+        "DSH_TUI_RESUME_SESSION",
+        "DSH_TUI_BACKEND",
+        "DSH_TUI_PRESET",
+        "DSH_TUI_PROFILE",
+        "DSH_TUI_WORKSPACE_TARGET",
+        "DSH_TUI_RESTART_CHILD",
     ),
 }
 WINDOWS = os.name == "nt"
@@ -72,6 +86,11 @@ FALLBACK_BINS = {
         "~/.local/bin/opencode", "~/.bun/bin/opencode", "~/.npm-global/bin/opencode",
     ],
     "agy": ["~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy"],
+    "dsh": [
+        "~/.local/bin/dsh-tui", "~/Library/pnpm/dsh-tui", "~/.local/share/pnpm/dsh-tui",
+        "~/.npm-global/bin/dsh-tui", "/opt/homebrew/bin/dsh-tui", "/usr/local/bin/dsh-tui",
+        "~/.local/bin/dst", "~/Library/pnpm/dst", "~/.local/share/pnpm/dst", "~/.npm-global/bin/dst",
+    ],
 }
 if WINDOWS:
     for backend, candidates in FALLBACK_BINS.items():
@@ -95,12 +114,18 @@ if WINDOWS:
         r"%USERPROFILE%\.opencode\bin\opencode.cmd",
         r"%USERPROFILE%\.bun\bin\opencode.exe",
     ]
+    FALLBACK_BINS["dsh"][:0] = [
+        r"%LOCALAPPDATA%\pnpm\dsh-tui.cmd",
+        r"%LOCALAPPDATA%\pnpm\dst.cmd",
+        r"%APPDATA%\npm\dst.cmd",
+    ]
 
 
 DEFAULT_CONFIG_PATH = "~/.config/agent-worker/config.json"
 PI_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 OPENCODE_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+DSH_EFFORTS = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 CODEX_PROVIDER_STRINGS = ("base_url", "env_key", "env_key_instructions", "experimental_bearer_token", "wire_api")
 CODEX_PROVIDER_TABLES = ("http_headers", "env_http_headers", "query_params", "auth", "aws")
 CODEX_PROVIDER_FLAGS = ("requires_openai_auth", "supports_websockets")
@@ -224,7 +249,7 @@ def resolve_model_effort(args, is_review: bool) -> tuple[str, str]:
         if args.effort:
             return "gemini-4-neon", args.effort
         return "gemini-4-neon-high", ""
-    if backend in ("pi", "opencode"):
+    if backend in ("pi", "opencode", "dsh"):
         return args.model or "", args.effort or ""
     return args.model or "", ""
 

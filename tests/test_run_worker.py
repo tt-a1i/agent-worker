@@ -30,7 +30,7 @@ if str(ROOT) not in sys.path:
 
 from scripts import config as worker_config
 from scripts import reporting, run_worker, runtime
-from scripts.backends import agy, codex, devin, kimi, minimax, opencode
+from scripts.backends import agy, codex, devin, dsh, kimi, minimax, opencode
 
 MOCK_HEADER = """#!/usr/bin/env python3
 import json, os, signal, sqlite3, subprocess, sys, time
@@ -1827,7 +1827,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         help_text = " ".join(proc.stdout.split())
         self.assertIn("codex/claude/qoder/pi/opencode only", help_text)
-        self.assertIn("codex/claude/qoder/devin/minimax/pi/opencode", help_text)
+        self.assertIn("codex/claude/qoder/devin/minimax/pi/opencode/dsh", help_text)
 
     def test_pi_doctor_parses_version_after_warnings_and_accepts_config(self):
         config = self.path("pi-config.json")
@@ -2385,6 +2385,674 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(agy._agy_edit_paths({"TargetFile": "a.py", "path": "b.py"}), ["a.py", "b.py"])
         self.assertEqual(agy._agy_test_exit({"output": "Command exited with code 2.\n"}), 2)
         self.assertIsNone(agy._agy_test_exit({"output": "all good"}))
+
+    # ------------------------------------------------------------------ dsh
+
+    def _write_native_dsh_mock(self, bin_dir, body):
+        src = self.write_mock("dsh-native", body)
+        if os.name == "nt":
+            (bin_dir / "dsh.py").write_bytes(src.with_suffix(".py").read_bytes())
+            target = bin_dir / "dsh.cmd"
+            target.write_bytes(f'@echo off\r\n"%MOCK_PYTHON_EXE%" "%~dp0dsh.py" %*\r\n'.encode("ascii"))
+        else:
+            target = bin_dir / "dsh"
+            target.write_bytes(src.read_bytes())
+            target.chmod(0o755)
+        self.register_mock_alias(target, src)
+        return target
+
+    def test_dsh_streams_progress_and_saves_final_report(self):
+        argv_file = self.path("dsh-argv.json")
+        stdin_file = self.path("dsh-stdin.txt")
+        report = self.path("dsh-report.md")
+        final_report = "# DSH 最终报告\n\n修复完成，所有测试通过。"
+        mock = self.write_mock("dsh", """
+            assert sys.argv[1:] == [
+                "run", "--output-format", "stream-json", "--cwd", os.environ["MOCK_REPO"],
+                "--permission-mode", "danger-full-access",
+            ], sys.argv
+            assert os.path.normcase(os.path.realpath(os.getcwd())) == os.path.normcase(
+                os.path.realpath(os.environ["MOCK_REPO"]))
+            raw_in = sys.stdin.buffer.read().decode("utf-8")
+            with open(os.environ["MOCK_STDIN_COPY"], "w", encoding="utf-8") as fh:
+                fh.write(raw_in)
+            sid = "dsh-ses-1"
+
+            def emit(kind, **fields):
+                print(json.dumps({"type": kind, **fields}, ensure_ascii=False), flush=True)
+
+            print("non-JSON dsh startup banner", flush=True)
+            emit("session", sessionId=sid)
+            emit("status", phase="step_start")
+            emit("thinking", text="**Inspect the workspace**")
+            emit("text", text="先查看代码结构。")
+            emit("tool_call", callId="c-write", tool="write",
+                 input={"file_path": os.path.join(os.getcwd(), "src", "app.py")})
+            emit("tool_call", callId="c-edit", tool="edit", input={"file_path": "lib/util.py"})
+            emit("tool_call", callId="c-edit", tool="edit", input={"file_path": "lib/util.py"})
+            emit("tool_call", callId="c-patch", tool="apply_patch", input={
+                "input": "*** Begin Patch\\n*** Update File: pkg/a.py\\n*** Move to: pkg/b.py\\n"
+                         "*** Add File: pkg/c.py\\n*** Delete File: pkg/d.py\\n*** End Patch",
+            })
+            emit("tool_call", callId="c-view", tool="str_replace_editor",
+                 input={"command": "view", "path": "README.md"})
+            emit("tool_call", callId="c-replace", tool="str_replace_editor",
+                 input={"command": "str_replace", "path": "src/config.py"})
+            emit("tool_call", callId="c-trunc", tool="write")
+            emit("tool_call", callId="c-test1", tool="bash", input={"command": "pytest -q"})
+            emit("tool_result", callId="c-test1", status="completed", result="1 failed, 2 passed\\n[exit code: 1]")
+            emit("tool_call", callId="c-test2", tool="bash", input={"command": "pytest -q"})
+            emit("tool_result", callId="c-test2", status="completed", result="5 passed\\n[exit code: 0]")
+            emit("tool_call", callId="c-test3", tool="bash_persistent", input={"command": "python3 -m unittest"})
+            emit("tool_result", callId="c-test3", status="completed",
+                 result="FAILED (failures=1)\\n[Command finished with exit code 2]")
+            emit("tool_call", callId="c-test4", tool="pwsh", input={"command": "pytest tests/"})
+            emit("tool_result", callId="c-test4", status="error", result="boom")
+            emit("tool_call", callId="c-agent", tool="subagent", input={"description": "Review test coverage"})
+            emit("text", text="工具步骤已完成。")
+            emit("status", phase="step_start")
+            emit("status", phase="turn_end", reason={"kind": "completed"})
+            emit("result", ok=True, sessionId=sid, text=os.environ["MOCK_FINAL_REPORT"])
+        """)
+        prompt_body = "修复 src/app.py 并验证\n" + "详" * 40_000
+        proc, outdir = self.run_cli(
+            "dsh", mock, "--thinking", "on", "-o", str(report),
+            stdin_text=prompt_body,
+            env_extra={
+                "MOCK_ARGV": str(argv_file),
+                "MOCK_REPO": os.path.abspath(self.repo),
+                "MOCK_STDIN_COPY": str(stdin_file),
+                "MOCK_FINAL_REPORT": final_report,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for fragment in (
+            "[start] dsh default",
+            "[thought] Inspect the workspace",
+            "[note] 先查看代码结构。",
+            "[note] 工具步骤已完成。",
+            "[edit] src/app.py",
+            "[edit] lib/util.py",
+            "[edit] pkg/a.py",
+            "[edit] pkg/b.py",
+            "[edit] pkg/c.py",
+            "[edit] pkg/d.py",
+            "[edit] src/config.py",
+            "[test] running",
+            "[warn] test failed (exit=1), fixing...",
+            "[warn] test failed (exit=2), fixing...",
+            "[warn] test failed, fixing...",
+            "[agent] Review test coverage",
+            "[done] ok steps=11",
+        ):
+            self.assertIn(fragment, proc.stdout)
+        self.assertEqual(proc.stdout.count("[edit] lib/util.py"), 1)
+        self.assertNotIn("[edit] README.md", proc.stdout)
+        self.assertNotIn("exit=0", proc.stdout)
+        self.assertNotIn("DSH 最终报告", proc.stdout)
+        self.assertNotIn("修复完成，所有测试通过", proc.stdout)
+        self.assertEqual(report.read_text(encoding="utf-8"), final_report)
+        self.assertEqual(self.read(outdir, "sid"), "dsh-ses-1\n")
+        self.assertEqual(self.read(outdir, "exit"), "0\n")
+        events = self.read(outdir, "events.jsonl")
+        self.assertIn("non-JSON dsh startup banner", events)
+        self.assertIn('"sessionId": "dsh-ses-1"', events)
+        self.assertFalse((outdir / "failure.md").exists())
+        self.assertEqual(json.loads(argv_file.read_text(encoding="utf-8")), [
+            "run", "--output-format", "stream-json", "--cwd", os.path.abspath(self.repo),
+            "--permission-mode", "danger-full-access",
+        ])
+        stdin_prompt = stdin_file.read_text(encoding="utf-8")
+        for rule in ("一句简短中文", "git commit", "git push", "密钥/凭证", "未请求的依赖", "仓库内创建报告文件"):
+            self.assertIn(rule, stdin_prompt)
+        self.assertTrue(stdin_prompt.endswith("\n\n" + prompt_body))
+        info = json.loads(self.read(outdir, "result.json"))
+        self.assertEqual(info["backend"], "dsh")
+        self.assertEqual(info["mode"], "exec")
+        self.assertIsNone(info["effort"])
+        self.assertIsNone(info["review_protection"])
+        self.assertEqual(info["status"], "success")
+        self.assertEqual(info["exit_code"], 0)
+        self.assertIsNone(info["failure_kind"])
+        self.assertEqual(info["steps"], 11)
+        self.assertTrue(info["work_started"])
+        self.assertTrue(info["session_confirmed"])
+        self.assertTrue(info["report_complete"])
+        self.assertEqual(info["report_source"], "result")
+
+    def test_dsh_model_effort_review_and_resume_options(self):
+        mock = self.write_mock("dsh", """
+            opts = sys.argv[1:]
+            prompt = sys.stdin.buffer.read().decode("utf-8")
+            prefix = ["run", "--output-format", "stream-json", "--cwd", os.environ["MOCK_REPO"],
+                      "--permission-mode", os.environ["EXPECTED_PERM"]]
+            assert opts[:7] == prefix, opts
+            rest = opts[7:]
+            mode = os.environ["EXPECTED_MODE"]
+            if mode == "default":
+                assert rest == [], opts
+            elif mode == "model":
+                assert rest == ["--provider", os.environ["EXPECTED_PROVIDER"],
+                                "--model", os.environ["EXPECTED_MODEL"]], opts
+            elif mode == "patch":
+                assert len(rest) == 2 and rest[0] == "--patch", opts
+                assert "--provider" not in opts and "--model" not in opts, opts
+                patch_path = rest[1]
+                assert os.path.isfile(patch_path), patch_path
+                if os.name != "nt":
+                    assert os.stat(patch_path).st_mode & 0o777 == 0o600, oct(os.stat(patch_path).st_mode)
+                with open(patch_path, encoding="utf-8") as fh:
+                    patch = json.load(fh)
+                assert patch == json.loads(os.environ["EXPECTED_PATCH"]), patch
+                with open(os.environ["MOCK_PATCH_PATH_COPY"], "w", encoding="utf-8") as fh:
+                    fh.write(patch_path)
+            elif mode == "resume":
+                assert rest == ["--session-id", "session-1"], opts
+            else:
+                raise AssertionError(mode)
+            if os.environ.get("EXPECT_REVIEW"):
+                assert "审查改动" in prompt and "这是只读审查" in prompt, prompt
+            sid = "session-1" if mode == "resume" else "dsh-opt-ses"
+            print(json.dumps({"type": "session", "sessionId": sid}), flush=True)
+            print(json.dumps({"type": "result", "ok": True, "sessionId": sid, "text": "Done."}), flush=True)
+        """)
+        for flags, start, perm, mode, extra in (
+            ((), "[start] dsh default", "danger-full-access", "default", {}),
+            (("-m", "kth/model"), "[start] dsh kth/model", "danger-full-access", "model",
+             {"EXPECTED_PROVIDER": "kth", "EXPECTED_MODEL": "model"}),
+            (("-m", "openrouter/anthropic/claude"), "[start] dsh openrouter/anthropic/claude",
+             "danger-full-access", "model", {"EXPECTED_PROVIDER": "openrouter", "EXPECTED_MODEL": "anthropic/claude"}),
+            (("-m", "kth/model", "-e", "high"), "[start] dsh kth/model (high)", "danger-full-access", "patch",
+             {"EXPECTED_PATCH": json.dumps([{"id": "agent-default-model", "config": {
+                 "provider": "kth", "model": "model", "reasoningEffort": "high"}}])}),
+            (("--review",), "[start] dsh default mode=review protection=prompt", "read-only", "default",
+             {"EXPECT_REVIEW": "1"}),
+            (("--resume", "session-1"), "[start] dsh default mode=resume", "danger-full-access", "resume", {}),
+        ):
+            with self.subTest(flags=flags):
+                patch_copy = self.path("dsh-patch-path.txt")
+                env = {
+                    "MOCK_REPO": os.path.abspath(self.repo),
+                    "EXPECTED_PERM": perm,
+                    "EXPECTED_MODE": mode,
+                    "MOCK_PATCH_PATH_COPY": str(patch_copy),
+                    **extra,
+                }
+                prompt = "审查改动" if "--review" in flags else "go"
+                proc, outdir = self.run_cli("dsh", mock, *flags, prompt=prompt, env_extra=env)
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn(start, proc.stdout)
+                self.assertEqual(self.read(outdir, "out.md"), "Done.")
+                info = json.loads(self.read(outdir, "result.json"))
+                if mode == "patch":
+                    self.assertEqual(info["effort"], "high")
+                    patch_path = pathlib.Path(patch_copy.read_text(encoding="utf-8"))
+                    self.assertFalse(patch_path.exists(), patch_path)
+                if "--review" in flags:
+                    self.assertEqual(info["mode"], "review")
+                    self.assertEqual(info["review_protection"], "prompt")
+                if mode == "resume":
+                    self.assertEqual(info["mode"], "resume")
+                    self.assertEqual(self.read(outdir, "sid"), "session-1\n")
+
+    def test_dsh_rejects_invalid_options_before_launch(self):
+        launched = self.path("dsh-launched")
+        mock = self.write_mock("dsh", """
+            with open(os.environ["MOCK_LAUNCHED"], "w", encoding="utf-8") as fh:
+                fh.write("launched")
+            raise AssertionError("must not launch")
+        """)
+        for flags, detail in (
+            (["-m", "   "], "dsh backend --model must use provider/model"),
+            (["-m", "modelonly"], "dsh backend --model must use provider/model"),
+            (["-m", "/model"], "dsh backend --model must use provider/model"),
+            (["-m", "provider/"], "dsh backend --model must use provider/model"),
+            (["-e", "high"], "dsh backend --effort requires --model provider/model"),
+            (["-e", "bogus", "-m", "a/b"], "dsh backend --effort must be one of"),
+            (["--fork", "s"], "does not support --fork"),
+            (["--ephemeral"], "does not support --ephemeral"),
+            (["--ignore-user-config"], "does not support --ignore-user-config"),
+            (["--strict-read-only", "--review"], "prompt-only"),
+        ):
+            with self.subTest(flags=flags):
+                proc, outdir = self.run_cli("dsh", mock, *flags, prompt="go",
+                                            env_extra={"MOCK_LAUNCHED": str(launched)})
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn(detail, proc.stderr)
+                self.assertFalse(outdir.exists())
+                self.assertFalse(launched.exists())
+
+    def test_dsh_native_fallback_on_unvalidated_runtime(self):
+        unavailable_tui = """
+            sys.stdin.read()
+            opts = sys.argv[1:]
+            if os.environ.get("EXPECTED_TUI_PROVIDER"):
+                assert opts[-4:] == ["--provider", os.environ["EXPECTED_TUI_PROVIDER"],
+                                     "--model", os.environ["EXPECTED_TUI_MODEL"]], opts
+                assert "--patch" not in opts, opts
+            if os.environ.get("EXPECTED_TUI_PERM"):
+                assert opts[opts.index("--permission-mode") + 1] == os.environ["EXPECTED_TUI_PERM"], opts
+            if os.environ.get("EMIT_SESSION_FIRST"):
+                print(json.dumps({"type": "session", "sessionId": "dsh-late-ses"}), flush=True)
+            print(json.dumps({"type": "error", "code": "ADAPTER_UNAVAILABLE",
+                              "message": "DSH runtime is not validated"}), flush=True)
+            sys.exit(3)
+        """
+        native_env = {"DSH_TUI_CLI_DSH_BIN": "", "DSH_TUI_CLI_NODE": ""}
+
+        separator = "\n--- dsh-tui run unavailable (exit 3), fallback to native dsh headless ---\n"
+
+        with self.subTest(case="default"):
+            bin_dir = self.path("native-bin")
+            bin_dir.mkdir()
+            tui = self.write_mock("dsh", """
+                assert "fallback task" in sys.stdin.buffer.read().decode("utf-8")
+                sys.stderr.write("attempt-1: dst rejected unvalidated runtime\\n")
+                print(json.dumps({"type": "error", "code": "ADAPTER_UNAVAILABLE",
+                                  "message": "DSH runtime is not validated"}), flush=True)
+                sys.exit(3)
+            """)
+            self._write_native_dsh_mock(bin_dir, """
+                assert sys.argv[1:] == [
+                    "--profile", "headless", "--", "--json", "--permission-mode", "danger-full-access", "-",
+                ], sys.argv
+                assert "fallback task" in sys.stdin.buffer.read().decode("utf-8")
+                sys.stderr.write("attempt-2: native headless started\\n")
+                for ev in (
+                    {"type": "session", "sessionId": "native-ses-1"},
+                    {"type": "status", "phase": "step_start"},
+                    {"type": "tool_call", "callId": "n1", "tool": "bash", "input": {"command": "pytest -q"}},
+                    {"type": "tool_result", "callId": "n1", "status": "completed", "result": "3 passed\\n[exit code: 0]"},
+                    {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}},
+                    {"type": "final", "sessionId": "native-ses-1", "reason": {"kind": "completed"},
+                     "text": "Native fallback report."},
+                ):
+                    print(json.dumps(ev), flush=True)
+            """)
+            proc, outdir = self.run_cli("dsh", tui, prompt="fallback task",
+                                        env_extra={**native_env, "PATH": str(bin_dir)})
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("[info] dsh-tui run does not validate this DSH runtime; using native dsh headless",
+                          proc.stdout)
+            self.assertIn("[test] running", proc.stdout)
+            raw_events = self.read(outdir, "events.jsonl")
+            event_lines = [line for line in raw_events.splitlines() if line.strip()]
+            self.assertEqual(len(event_lines), 7)
+            self.assertEqual(json.loads(event_lines[0]), {
+                "type": "error", "code": "ADAPTER_UNAVAILABLE", "message": "DSH runtime is not validated",
+            })
+            self.assertEqual(json.loads(event_lines[1]), {"type": "session", "sessionId": "native-ses-1"})
+            self.assertTrue(all("schemaVersion" not in line for line in event_lines[1:]))
+            self.assertEqual(json.loads(event_lines[-1])["type"], "final")
+            self.assertEqual(self.read(outdir, "stderr.log"),
+                             "attempt-1: dst rejected unvalidated runtime\n" + separator
+                             + "attempt-2: native headless started\n")
+            self.assertEqual(self.read(outdir, "out.md"), "Native fallback report.")
+            self.assertEqual(self.read(outdir, "sid"), "native-ses-1\n")
+            info = json.loads(self.read(outdir, "result.json"))
+            self.assertEqual(info["status"], "success")
+            self.assertEqual(info["steps"], 1)
+            self.assertTrue(info["session_confirmed"])
+            self.assertEqual(info["report_source"], "result")
+            self.assertFalse((outdir / "failure.md").exists())
+
+        with self.subTest(case="native-stderr-only-failure"):
+            bin_dir = self.path("native-bin")
+            bin_dir.mkdir()
+            tui = self.write_mock("dsh", """
+                sys.stdin.read()
+                sys.stderr.write("attempt-1: DSH runtime not validated\\n")
+                print(json.dumps({"type": "error", "code": "ADAPTER_UNAVAILABLE",
+                                  "message": "DSH runtime is not validated"}), flush=True)
+                sys.exit(3)
+            """)
+            self._write_native_dsh_mock(bin_dir, """
+                sys.stdin.read()
+                sys.stderr.write("attempt-2: native provider crashed\\n")
+                sys.exit(1)
+            """)
+            proc, outdir = self.run_cli("dsh", tui, prompt="go",
+                                        env_extra={**native_env, "PATH": str(bin_dir)})
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertEqual(self.read(outdir, "stderr.log"),
+                             "attempt-1: DSH runtime not validated\n" + separator
+                             + "attempt-2: native provider crashed\n")
+            self.assertIn("ADAPTER_UNAVAILABLE", self.read(outdir, "events.jsonl"))
+            failure = self.read(outdir, "failure.md")
+            self.assertNotIn("fallback: native dsh headless", failure)
+            self.assertIn("## 最后一条结构化错误或状态\n\n    （无）", failure)
+            self.assertIn("attempt-1: DSH runtime not validated", failure)
+            self.assertIn("--- dsh-tui run unavailable (exit 3), fallback to native dsh headless ---", failure)
+            self.assertIn("attempt-2: native provider crashed", failure)
+            info = json.loads(self.read(outdir, "result.json"))
+            self.assertEqual(info["status"], "failed")
+            self.assertEqual(info["exit_code"], 1)
+            self.assertEqual(info["failure_kind"], "backend_error")
+            self.assertFalse(info["report_complete"])
+
+        with self.subTest(case="model-patch"):
+            bin_dir = self.path("native-bin")
+            bin_dir.mkdir()
+            patch_copy = self.path("dsh-native-patch-path.txt")
+            tui = self.write_mock("dsh", unavailable_tui)
+            self._write_native_dsh_mock(bin_dir, """
+                opts = sys.argv[1:]
+                assert opts[:3] == ["--profile", "headless", "--patch"], opts
+                assert opts[4:] == ["--", "--json", "--permission-mode", "danger-full-access", "-"], opts
+                patch_path = opts[3]
+                with open(patch_path, encoding="utf-8") as fh:
+                    patch = json.load(fh)
+                assert patch == [{"id": "agent-default-model", "config": {"provider": "kth", "model": "model"}}], patch
+                with open(os.environ["MOCK_PATCH_PATH_COPY"], "w", encoding="utf-8") as fh:
+                    fh.write(patch_path)
+                sys.stdin.read()
+                print(json.dumps({"type": "final", "sessionId": "native-ses-2",
+                                  "reason": {"kind": "completed"}, "text": "Native model report."}), flush=True)
+            """)
+            proc, outdir = self.run_cli("dsh", tui, "-m", "kth/model", prompt="go", env_extra={
+                **native_env, "PATH": str(bin_dir), "EXPECTED_TUI_PROVIDER": "kth", "EXPECTED_TUI_MODEL": "model",
+                "MOCK_PATCH_PATH_COPY": str(patch_copy),
+            })
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertEqual(self.read(outdir, "out.md"), "Native model report.")
+            self.assertEqual(self.read(outdir, "sid"), "native-ses-2\n")
+            self.assertFalse(pathlib.Path(patch_copy.read_text(encoding="utf-8")).exists())
+
+        with self.subTest(case="review"):
+            bin_dir = self.path("native-bin")
+            bin_dir.mkdir()
+            tui = self.write_mock("dsh", unavailable_tui)
+            self._write_native_dsh_mock(bin_dir, """
+                assert sys.argv[1:] == [
+                    "--profile", "headless", "--", "--json", "--permission-mode", "read-only", "-",
+                ], sys.argv
+                assert "这是只读审查" in sys.stdin.buffer.read().decode("utf-8")
+                print(json.dumps({"type": "final", "sessionId": "native-ses-3",
+                                  "reason": {"kind": "completed"}, "text": "Review done."}), flush=True)
+            """)
+            proc, outdir = self.run_cli("dsh", tui, "--review", prompt="审查改动", env_extra={
+                **native_env, "PATH": str(bin_dir), "EXPECTED_TUI_PERM": "read-only",
+            })
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("mode=review protection=prompt", proc.stdout)
+            self.assertIn("[info] dsh-tui run 未验证当前 DSH 版本，改用原生 dsh headless", proc.stdout)
+            self.assertEqual(self.read(outdir, "out.md"), "Review done.")
+
+        with self.subTest(case="after-session-no-fallback"):
+            bin_dir = self.path("native-bin")
+            bin_dir.mkdir()
+            native_ran = self.path("native-ran")
+            tui = self.write_mock("dsh", unavailable_tui)
+            self._write_native_dsh_mock(bin_dir, """
+                with open(os.environ["MOCK_NATIVE_RAN"], "w", encoding="utf-8") as fh:
+                    fh.write("ran")
+                raise AssertionError("native dsh must not run")
+            """)
+            proc, outdir = self.run_cli("dsh", tui, prompt="go", env_extra={
+                **native_env, "PATH": str(bin_dir), "EMIT_SESSION_FIRST": "1",
+                "MOCK_NATIVE_RAN": str(native_ran),
+            })
+            self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+            self.assertFalse(native_ran.exists())
+            self.assertNotIn("[info]", proc.stdout)
+            self.assertIn("[warn] dsh-TUI error: ADAPTER_UNAVAILABLE: DSH runtime is not validated", proc.stdout)
+            self.assertIn("ADAPTER_UNAVAILABLE", self.read(outdir, "events.jsonl"))
+            self.assertEqual(self.read(outdir, "sid"), "dsh-late-ses\n")
+            info = json.loads(self.read(outdir, "result.json"))
+            self.assertEqual(info["status"], "failed")
+            self.assertEqual(info["exit_code"], 3)
+            self.assertEqual(info["failure_kind"], "backend_error")
+
+        with self.subTest(case="missing-native-dsh"):
+            empty_bin = self.path("empty-bin")
+            empty_bin.mkdir()
+            empty_home = self.path("empty-home")
+            empty_home.mkdir()
+            tui = self.write_mock("dsh", unavailable_tui)
+            with patch.object(dsh, "NATIVE_DSH_FALLBACK_BINS", (str(empty_home / ".local" / "bin" / "dsh"),)):
+                proc, outdir = self.run_cli("dsh", tui, prompt="go", env_extra={
+                    **native_env, "PATH": str(empty_bin), "HOME": str(empty_home),
+                    "USERPROFILE": str(empty_home), "LOCALAPPDATA": str(empty_home), "APPDATA": str(empty_home),
+                })
+            self.assertEqual(proc.returncode, 127, proc.stdout + proc.stderr)
+            self.assertEqual(self.read(outdir, "exit").strip(), "127")
+            self.assertIn("找不到可执行文件 dsh", self.read(outdir, "stderr.log"))
+            self.assertEqual(self.read(outdir, "events.jsonl"), "")
+            self.assertIn("next=check CLI installation and PATH", proc.stdout)
+            info = json.loads(self.read(outdir, "result.json"))
+            self.assertEqual(info["exit_code"], 127)
+            self.assertEqual(info["failure_kind"], "missing_binary")
+
+    def test_dsh_recovers_after_non_completed_turn_end(self):
+        mock = self.write_mock("dsh", """
+            sys.stdin.read()
+            for ev in json.loads(os.environ["MOCK_EVENTS"]):
+                print(json.dumps(ev), flush=True)
+        """)
+        for label, first_reason, terminal in (
+            ("max-tokens-result", {"kind": "max-tokens"},
+             {"type": "result", "ok": True, "sessionId": "dsh-recover", "text": "recovered final"}),
+            ("error-result", {"kind": "error", "error": {"code": "RATE_LIMIT", "message": "slow down"}},
+             {"type": "result", "ok": True, "sessionId": "dsh-recover", "text": "recovered final"}),
+            ("max-tokens-native-final", {"kind": "max-tokens"},
+             {"type": "final", "sessionId": "dsh-recover", "reason": {"kind": "completed"}, "text": "recovered final"}),
+        ):
+            with self.subTest(label=label):
+                events = [
+                    {"type": "session", "sessionId": "dsh-recover"},
+                    {"type": "status", "phase": "turn_start"},
+                    {"type": "status", "phase": "step_start"},
+                    {"type": "text", "text": "First turn progress."},
+                    {"type": "tool_call", "callId": "r1", "tool": "bash", "input": {"command": "ls"}},
+                    {"type": "status", "phase": "turn_end", "reason": first_reason},
+                    {"type": "status", "phase": "turn_start"},
+                    {"type": "status", "phase": "step_start"},
+                    {"type": "text", "text": "recovered final"},
+                    {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}},
+                    terminal,
+                ]
+                proc, outdir = self.run_cli("dsh", mock, prompt="go",
+                                            env_extra={"MOCK_EVENTS": json.dumps(events)})
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("[warn] dsh-TUI error:", proc.stdout)
+                self.assertEqual(self.read(outdir, "out.md"), "recovered final")
+                self.assertFalse((outdir / "failure.md").exists())
+                info = json.loads(self.read(outdir, "result.json"))
+                self.assertEqual(info["status"], "success")
+                self.assertEqual(info["exit_code"], 0)
+                self.assertIsNone(info["failure_kind"])
+                self.assertTrue(info["report_complete"])
+                self.assertEqual(info["report_source"], "result")
+
+    def test_dsh_structured_errors_and_missing_report_fail(self):
+        mock = self.write_mock("dsh", """
+            sys.stdin.read()
+            for ev in json.loads(os.environ["MOCK_EVENTS"]):
+                print(json.dumps(ev), flush=True)
+            sys.exit(int(os.environ["MOCK_EXIT"]))
+        """)
+        for label, events, exit_code, expected_kind, checks in (
+            ("turn-end-auth-error", [
+                {"type": "status", "phase": "turn_end", "reason": {
+                    "kind": "error", "error": {"code": "INVALID_CREDENTIAL", "message": "bad key"}}},
+                {"type": "error", "code": "TASK_FAILED", "message": "Task failed"},
+                {"type": "error", "code": "TASK_FAILED", "message": "Task failed"},
+            ], 1, "backend_error", {
+                "failure": ("    error: INVALID_CREDENTIAL: bad key", "检查 dsh-TUI 所选模型的提供商认证和连接"),
+                "not_in_failure": ("    TASK_FAILED",),
+                "stdout": ("next=check provider authentication and connection",),
+            }),
+            ("result-task-failed-preserves-turn-end-auth-error", [
+                {"type": "status", "phase": "turn_end", "reason": {
+                    "kind": "error", "error": {"code": "INVALID_CREDENTIAL", "message": "bad key"}}},
+                {"type": "result", "ok": False, "error": {"code": "TASK_FAILED", "message": "Task failed"}},
+            ], 1, "backend_error", {
+                "failure": ("    error: INVALID_CREDENTIAL: bad key", "检查 dsh-TUI 所选模型的提供商认证和连接"),
+                "not_in_failure": ("    TASK_FAILED",),
+                "stdout": ("next=check provider authentication and connection",),
+                "out_md": "",
+                "report_source": None,
+            }),
+            ("blank-result", [
+                {"type": "session", "sessionId": "dsh-blank"},
+                {"type": "result", "ok": True, "sessionId": "dsh-blank", "text": "  \n\t "},
+            ], 0, "missing_report", {
+                "failure": ("dsh-TUI did not return a complete final answer",),
+                "stdout": ("missing final report",),
+                "out_md": "",
+                "report_source": None,
+            }),
+            ("intermediate-text-without-result", [
+                {"type": "session", "sessionId": "dsh-partial"},
+                {"type": "status", "phase": "step_start"},
+                {"type": "text", "text": "Still investigating the code."},
+                {"type": "tool_call", "callId": "c1", "tool": "bash", "input": {"command": "ls"}},
+                {"type": "text", "text": "Halfway through."},
+                {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}},
+            ], 0, "missing_report", {
+                "failure": ("dsh-TUI did not return a complete final answer",),
+                "stdout": ("[note] Still investigating the code.", "missing final report"),
+                "out_md": "Halfway through.",
+                "not_in_out_md": ("Still investigating the code.",),
+                "report_source": "partial",
+            }),
+            ("two-notes-then-error", [
+                {"type": "session", "sessionId": "dsh-two-notes"},
+                {"type": "status", "phase": "step_start"},
+                {"type": "text", "text": "First progress note."},
+                {"type": "tool_call", "callId": "n1", "tool": "bash", "input": {"command": "ls"}},
+                {"type": "text", "text": "Second progress note."},
+                {"type": "tool_call", "callId": "n2", "tool": "read", "input": {"file_path": "a.py"}},
+                {"type": "error", "code": "E_BOOM", "message": "crashed"},
+            ], 1, "backend_error", {
+                "failure": ("    E_BOOM: crashed",),
+                "stdout": ("[note] First progress note.", "[note] Second progress note."),
+                "out_md": "Second progress note.",
+                "not_in_out_md": ("First progress note.",),
+                "report_source": "partial",
+            }),
+            ("native-final-error-exit-zero", [
+                {"type": "session", "sessionId": "dsh-final-err"},
+                {"type": "final", "sessionId": "dsh-final-err",
+                 "reason": {"kind": "error", "error": {"code": "PROVIDER_NOT_FOUND", "message": "no such provider"}},
+                 "text": "ignored text"},
+            ], 0, "backend_error", {
+                "failure": ("    error: PROVIDER_NOT_FOUND: no such provider",),
+                "stdout": ("next=check provider authentication and connection",),
+                "out_md": "",
+                "report_source": None,
+            }),
+            ("native-final-null-reason", [
+                {"type": "session", "sessionId": "dsh-null-reason"},
+                {"type": "final", "sessionId": "dsh-null-reason", "reason": None, "text": "premature text"},
+            ], 0, "backend_error", {
+                "failure": ("    final: missing completed reason",),
+                "stdout": ("[warn] dsh-TUI error: final: missing completed reason",),
+                "out_md": "",
+                "report_source": None,
+            }),
+            ("native-final-missing-reason", [
+                {"type": "final", "sessionId": "dsh-no-reason", "text": "premature text"},
+            ], 0, "backend_error", {
+                "failure": ("    final: missing completed reason",),
+                "stdout": ("[warn] dsh-TUI error: final: missing completed reason",),
+                "out_md": "",
+                "report_source": None,
+            }),
+            ("failing-result-after-completed", [
+                {"type": "session", "sessionId": "dsh-stale-result"},
+                {"type": "result", "ok": True, "sessionId": "dsh-stale-result", "text": "stale report"},
+                {"type": "result", "ok": False, "sessionId": "dsh-stale-result",
+                 "error": {"code": "TASK_FAILED", "message": "late failure"}},
+            ], 0, "backend_error", {
+                "failure": ("    TASK_FAILED: late failure",),
+                "stdout": ("[warn] dsh-TUI error: TASK_FAILED: late failure",),
+                "out_md": "",
+                "not_in_out_md": ("stale report",),
+                "report_source": None,
+            }),
+            ("failing-final-after-completed", [
+                {"type": "session", "sessionId": "dsh-stale-final"},
+                {"type": "final", "sessionId": "dsh-stale-final",
+                 "reason": {"kind": "completed"}, "text": "stale native report"},
+                {"type": "final", "sessionId": "dsh-stale-final",
+                 "reason": {"kind": "error", "error": {"code": "E_LATE", "message": "late abort"}},
+                 "text": "ignored"},
+            ], 0, "backend_error", {
+                "failure": ("    error: E_LATE: late abort",),
+                "stdout": ("[warn] dsh-TUI error: error: E_LATE: late abort",),
+                "out_md": "",
+                "not_in_out_md": ("stale native report",),
+                "report_source": None,
+            }),
+        ):
+            with self.subTest(label=label):
+                proc, outdir = self.run_cli("dsh", mock, prompt="go", env_extra={
+                    "MOCK_EVENTS": json.dumps(events), "MOCK_EXIT": str(exit_code),
+                })
+                self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                info = json.loads(self.read(outdir, "result.json"))
+                self.assertEqual(info["exit_code"], 1)
+                self.assertEqual(info["status"], "failed")
+                self.assertEqual(info["failure_kind"], expected_kind)
+                self.assertFalse(info["report_complete"])
+                if "report_source" in checks:
+                    self.assertEqual(info["report_source"], checks["report_source"])
+                if "out_md" in checks:
+                    out_md = self.read(outdir, "out.md")
+                    self.assertEqual(out_md, checks["out_md"])
+                    for text in checks.get("not_in_out_md", ()):
+                        self.assertNotIn(text, out_md)
+                failure = self.read(outdir, "failure.md")
+                for text in checks["failure"]:
+                    self.assertIn(text, failure)
+                for text in checks.get("not_in_failure", ()):
+                    self.assertNotIn(text, failure)
+                for text in checks["stdout"]:
+                    self.assertIn(text, proc.stdout)
+
+    def test_dsh_doctor_probes_version_and_strips_nested_env(self):
+        nested = {
+            "DSH_SESSION_ID": "parent-dsh-sid",
+            "DSH_PTY_SESSION_ID": "parent-pty",
+            "DSH_SHELL": "1",
+            "DSH_PROFILE": "parent-profile",
+            "DSH_PROFILE_DIR": "/tmp/parent-profile",
+            "DSH_TUI_RESUME_SESSION": "parent-resume-sid",
+            "DSH_TUI_BACKEND": "parent-backend",
+            "DSH_TUI_PRESET": "parent-preset",
+            "DSH_TUI_PROFILE": "parent-tui-profile",
+            "DSH_TUI_WORKSPACE_TARGET": "parent-workspace",
+            "DSH_TUI_RESTART_CHILD": "1",
+        }
+        mock = self.write_mock("dsh", """
+            assert sys.argv[1:] == ["--version"], sys.argv
+            for key in os.environ["EXPECTED_STRIPPED"].split(","):
+                assert key not in os.environ, key
+            assert os.environ["DSH_HOME"] == "/tmp/dsh-home"
+            assert os.environ["DSH_TUI_CLI_DSH_BIN"] == "/tmp/dsh-cli.js"
+            print("@deepseek-harness-tui/dsh-tui 0.21.3 (launcher)")
+        """)
+        for binary in (mock, self.path("missing-dsh")):
+            with self.subTest(binary=binary):
+                proc = self.run_argv("dsh", binary, ["--doctor"], env_extra={
+                    **nested,
+                    "EXPECTED_STRIPPED": ",".join(nested),
+                    "DSH_HOME": "/tmp/dsh-home",
+                    "DSH_TUI_CLI_DSH_BIN": "/tmp/dsh-cli.js",
+                })
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("dsh-TUI · 已启用 · include_user_config: 保留", proc.stdout)
+                self.assertIn("DSH_SESSION_ID", proc.stdout)
+                self.assertIn("DSH_TUI_RESUME_SESSION", proc.stdout)
+                self.assertNotIn("parent-dsh-sid", proc.stdout)
+                self.assertNotIn("parent-resume-sid", proc.stdout)
+                self.assertNotIn("DSH_HOME", proc.stdout)
+                if binary == mock:
+                    self.assertIn(f"{mock} · @deepseek-harness-tui/dsh-tui 0.21.3 (launcher)", proc.stdout)
+                else:
+                    self.assertIn("请安装 dsh-TUI CLI", proc.stdout)
+                    self.assertIn("AGENT_WORKER_DSH_BIN", proc.stdout)
 
     # ------------------------------------------------------------------ minimax
 
@@ -3135,6 +3803,9 @@ class WorkerTests(unittest.TestCase):
                 {"type": "text", "part": {"text": answer}}, {"type": "step_finish", "part": {"reason": "stop"}}]),
             ("agy", "prompt", "result", [
                 {"event": "result", "result": {"status": "SUCCESS", "response": answer}}]),
+            ("dsh", "prompt", "result", [
+                {"type": "status", "phase": "turn_end", "reason": {"kind": "completed"}},
+                {"type": "result", "ok": True, "text": answer}]),
             ("devin", "prompt", "stdout", []),
         ):
             stream = "\n".join(map(json.dumps, events)) if events else answer
@@ -3175,7 +3846,7 @@ class WorkerTests(unittest.TestCase):
         cases = [("codex", ["--strict-read-only"], "requires --review")]
         for flag in ("--base", "--commit"):
             cases.extend(("codex", [flag, value], "non-empty") for value in ("", " \t"))
-        for backend in ("claude", "qoder", "kimi", "devin", "minimax", "opencode", "pi", "agy"):
+        for backend in ("claude", "qoder", "kimi", "devin", "minimax", "opencode", "pi", "agy", "dsh"):
             cases.append((backend, ["--skip-git-repo-check"], "--skip-git-repo-check"))
             if backend != "pi":
                 cases.append((backend, ["--strict-read-only", "--review"], "prompt-only"))
@@ -3914,15 +4585,198 @@ class RunnerUnitTests(unittest.TestCase):
 
     def test_nested_host_env_case_matching_and_backend_scope(self):
         env = {"ClaudeCode": "parent", "CLAUDECODE": "another", "CLAUDE_CODE_session_ID": "sid",
-               "ANTHROPIC_API_KEY": "keep", "qoder_agent_sdk_entrypoint": "sdk"}
+               "ANTHROPIC_API_KEY": "keep", "qoder_agent_sdk_entrypoint": "sdk",
+               "dsh_session_id": "parent-dsh", "DSH_TUI_RESUME_SESSION": "resume", "DSH_HOME": "keep"}
         for windows in (False, True):
             with self.subTest(windows=windows), patch.object(runtime, "WINDOWS", windows):
                 self.assertCountEqual(runtime.nested_host_env_keys("claude", env),
                                       ("ClaudeCode", "CLAUDECODE", "CLAUDE_CODE_session_ID") if windows else ("CLAUDECODE",))
                 self.assertEqual(runtime.nested_host_env_keys("qoder", env),
                                  ["qoder_agent_sdk_entrypoint"] if windows else [])
+                self.assertEqual(runtime.nested_host_env_keys("dsh", env),
+                                 ["dsh_session_id", "DSH_TUI_RESUME_SESSION"] if windows else ["DSH_TUI_RESUME_SESSION"])
                 for backend in ("codex", "kimi", "devin", None):
                     self.assertEqual(runtime.nested_host_env_keys(backend, env), [])
+
+    def test_dsh_edit_paths_extracts_files_and_patch_headers(self):
+        self.assertEqual(
+            dsh._dsh_edit_paths("write", {"file_path": " src/app.py ", "target_file": "src/app.py",
+                                          "notebook_path": "nb.ipynb"}),
+            ["src/app.py", "nb.ipynb"],
+        )
+        self.assertEqual(
+            dsh._dsh_edit_paths("edit", {"FILE_PATH": "a.py\r", "path": "b.py", "ignored": "c.py", "empty": "  "}),
+            ["a.py", "b.py"],
+        )
+        patch_text = (
+            "*** Begin Patch\r\n*** Update File: pkg/a.py\r\n*** Move to: pkg/b.py\r\n"
+            "*** Add File: pkg/c.py\r\n*** Delete File: pkg/d.py\r\n*** Update File: pkg/a.py\r\n*** End Patch\r\n"
+        )
+        self.assertEqual(
+            dsh._dsh_edit_paths("apply_patch", {"input": patch_text}),
+            ["pkg/a.py", "pkg/b.py", "pkg/c.py", "pkg/d.py"],
+        )
+        self.assertEqual(dsh._dsh_edit_paths("write", {"patchText": "*** Add File: only.py\n"}), ["only.py"])
+        for command in ("create", "STR_REPLACE", " insert "):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    dsh._dsh_edit_paths("str_replace_editor", {"command": command, "path": " src/x.py "}),
+                    ["src/x.py"],
+                )
+        for args in (
+            {"command": "view", "path": "src/x.py"},
+            {"command": "undo_edit", "path": "src/x.py"},
+            {"path": "src/x.py"},
+            {"command": "create", "path": "  "},
+            {"command": "create", "path": 123},
+        ):
+            with self.subTest(args=args):
+                self.assertEqual(dsh._dsh_edit_paths("str_replace_editor", args), [])
+
+    def test_dsh_test_exit_and_reason_error_helpers(self):
+        self.assertEqual(dsh._dsh_test_exit("1 failed\n[exit code: 1]"), 1)
+        self.assertEqual(dsh._dsh_test_exit("ok\n[Command finished with exit code 2]"), 2)
+        self.assertEqual(dsh._dsh_test_exit("[exit code: 0]"), 0)
+        self.assertEqual(dsh._dsh_test_exit("[exit code: -9]"), -9)
+        self.assertEqual(dsh._dsh_test_exit("[exit code: 1]\n[Command finished with exit code 0]"), 0)
+        self.assertEqual(dsh._dsh_test_exit("x" * 2048 + "[exit code: 3]"), 3)
+        self.assertIsNone(dsh._dsh_test_exit("[exit code: 1]" + "x" * 1100))
+        for value in (None, 0, "", "all passed", {"result": "[exit code: 1]"}):
+            with self.subTest(value=value):
+                self.assertIsNone(dsh._dsh_test_exit(value))
+
+        for reason, expected in (
+            (None, ""),
+            ("error", ""),
+            ({}, ""),
+            ({"kind": "completed"}, ""),
+            ({"kind": "error", "error": {"code": "INVALID_CREDENTIAL", "message": "bad key"}},
+             "error: INVALID_CREDENTIAL: bad key"),
+            ({"kind": "error", "error": {"message": "boom"}}, "error: boom"),
+            ({"kind": "error", "error": {"code": "E_FAIL"}}, "error: E_FAIL"),
+            ({"kind": "canceled", "reason": "user"}, "canceled: user"),
+            ({"kind": "interrupted", "reason": {"kind": "timeout"}}, "interrupted: timeout"),
+            ({"kind": "max_turns"}, "max_turns"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(dsh._dsh_reason_error(reason), expected)
+
+    def test_dsh_split_model_spec_and_native_cmd_resolution(self):
+        for spec, expected in (
+            ("kth/model", ("kth", "model")),
+            ("openrouter/anthropic/claude", ("openrouter", "anthropic/claude")),
+            ("  kth / model  ", ("kth", "model")),
+            ("modelonly", ("modelonly", "")),
+            ("/model", ("", "model")),
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(dsh.split_model_spec(spec), expected)
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            cwd = root / "repo"
+            cwd.mkdir()
+            empty_home = root / "home"
+            empty_home.mkdir()
+            exe = ".exe" if os.name == "nt" else ""
+            node = bin_dir / f"node{exe}"
+            node.write_text("", encoding="utf-8")
+            node.chmod(0o755)
+            cli_js = cwd / "cli.mjs"
+            cli_js.write_text("// dsh cli\n", encoding="utf-8")
+            native_dsh = bin_dir / f"dsh{exe}"
+            fallback_dsh = empty_home / "fallback-dsh"
+            fallback_dsh.write_text("", encoding="utf-8")
+            fallback_dsh.chmod(0o755)
+            base_env = {
+                "PATH": str(bin_dir),
+                "HOME": str(empty_home),
+                "USERPROFILE": str(empty_home),
+                "DSH_TUI_CLI_DSH_BIN": "cli.mjs",
+                "DSH_TUI_CLI_NODE": "",
+            }
+            with patch.dict(os.environ, base_env, clear=True), \
+                    patch.object(dsh, "NATIVE_DSH_FALLBACK_BINS", (str(fallback_dsh),)):
+                self.assertEqual(dsh._native_dsh_cmd(str(cwd)), [str(node), str(cli_js)])
+
+                custom_node = bin_dir / f"custom-node{exe}"
+                custom_node.write_text("", encoding="utf-8")
+                custom_node.chmod(0o755)
+                with patch.dict(os.environ, {"DSH_TUI_CLI_DSH_BIN": str(cli_js), "DSH_TUI_CLI_NODE": "custom-node"}):
+                    self.assertEqual(dsh._native_dsh_cmd(str(cwd)), [str(custom_node), str(cli_js)])
+
+                native_dsh.write_text("", encoding="utf-8")
+                native_dsh.chmod(0o755)
+                with patch.dict(os.environ, {"DSH_TUI_CLI_DSH_BIN": str(cwd / "missing.js")}):
+                    self.assertEqual(dsh._native_dsh_cmd(str(cwd)), [str(native_dsh)])
+
+                native_dsh.unlink()
+                with patch.dict(os.environ, {"DSH_TUI_CLI_DSH_BIN": ""}):
+                    self.assertEqual(dsh._native_dsh_cmd(str(cwd)), [str(fallback_dsh)])
+                    fallback_dsh.unlink()
+                    with self.assertRaises(worker_config._BackendNotFound) as caught:
+                        dsh._native_dsh_cmd(str(cwd))
+                    self.assertEqual(caught.exception.filename, "dsh")
+
+            empty_bin = root / "empty-bin"
+            empty_bin.mkdir()
+            abs_node = root / "node-dist" / f"fake-node{exe}"
+            abs_node.parent.mkdir()
+            abs_node.write_text("", encoding="utf-8")
+            abs_node.chmod(0o755)
+            rel_node = cwd / "tools" / f"fake-node{exe}"
+            rel_node.parent.mkdir()
+            rel_node.write_text("", encoding="utf-8")
+            rel_node.chmod(0o755)
+            rel_node_spec = os.path.join("tools", f"fake-node{exe}")
+            no_node_env = {
+                "PATH": str(empty_bin),
+                "HOME": str(empty_home),
+                "USERPROFILE": str(empty_home),
+                "DSH_TUI_CLI_DSH_BIN": str(cli_js),
+            }
+            with patch.dict(os.environ, no_node_env, clear=True):
+                with patch.dict(os.environ, {"DSH_TUI_CLI_NODE": ""}):
+                    self.assertIsNone(dsh._resolve_node(str(cwd)))
+                for node_spec, expected_node in ((str(abs_node), abs_node), (rel_node_spec, rel_node)):
+                    with self.subTest(node_spec=node_spec), \
+                            patch.dict(os.environ, {"DSH_TUI_CLI_NODE": node_spec}):
+                        self.assertEqual(dsh._resolve_node(str(cwd)), str(expected_node))
+                        self.assertEqual(dsh._native_dsh_cmd(str(cwd)), [str(expected_node), str(cli_js)])
+
+            native_dsh.write_text("", encoding="utf-8")
+            native_dsh.chmod(0o755)
+            with patch.dict(os.environ, {
+                "PATH": os.pathsep.join((str(empty_bin), str(bin_dir))),
+                "HOME": str(empty_home), "USERPROFILE": str(empty_home),
+                "DSH_TUI_CLI_DSH_BIN": str(cli_js),
+                "DSH_TUI_CLI_NODE": os.path.join("tools", f"missing-node{exe}"),
+            }, clear=True):
+                self.assertIsNone(dsh._resolve_node(str(cwd)))
+                self.assertEqual(dsh._native_dsh_cmd(str(cwd)), [str(native_dsh)])
+
+            relative_dsh = cwd / f"relative-dsh{exe}"
+            relative_dsh.write_text("", encoding="utf-8")
+            relative_dsh.chmod(0o755)
+            tilde_dir = cwd / "~" / "missing-home" / "bin"
+            tilde_dir.mkdir(parents=True)
+            tilde_dsh = tilde_dir / "dsh"
+            tilde_dsh.write_text("", encoding="utf-8")
+            tilde_dsh.chmod(0o755)
+            candidates = (f"relative-dsh{exe}", "~/missing-home/bin/dsh")
+            for home_label, home_env in (
+                ("unset", {"PATH": str(empty_bin)}),
+                ("empty", {"PATH": str(empty_bin), "HOME": "", "USERPROFILE": "", "HOMEDRIVE": "", "HOMEPATH": ""}),
+            ):
+                with self.subTest(home=home_label), \
+                        patch.dict(os.environ, home_env, clear=True), \
+                        patch.object(os.path, "expanduser", side_effect=lambda p: p), \
+                        patch.object(dsh, "NATIVE_DSH_FALLBACK_BINS", candidates):
+                    with self.assertRaises(worker_config._BackendNotFound) as caught:
+                        dsh._native_dsh_cmd(str(cwd))
+                    self.assertEqual(caught.exception.filename, "dsh")
 
     def test_windows_backend_lookup_skips_implicit_current_directory(self):
         with tempfile.TemporaryDirectory() as temp:

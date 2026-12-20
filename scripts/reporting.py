@@ -52,7 +52,8 @@ AUTH_CONNECTION_RE = re.compile(
     r"|\b(?:invalid_api_key|no api[ _-]key found)\b"
     r"|\b(?:(?:invalid|incorrect|missing|expired) api[ _-]key|api[ _-]key (?:is )?(?:invalid|missing|required|not set))\b"
     r"|\b(?:(?:api|proxy|provider|upstream) connection (?:refused|failed|timed out)|econnrefused)\b"
-    r"|\b(?:failed to connect to (?:the )?(?:api|proxy|provider)|(?:unknown|unsupported|unconfigured) model provider)\b",
+    r"|\b(?:failed to connect to (?:the )?(?:api|proxy|provider)|(?:unknown|unsupported|unconfigured) model provider)\b"
+    r"|\b(?:missing_credential|invalid_credential|provider_not_found)\b",
     re.IGNORECASE,
 )
 LOWERCASE_EDIT_TOOLS = frozenset({
@@ -508,7 +509,7 @@ def failure_action(ctx: Ctx, steps: int, stderr_tail: str) -> tuple[str, str]:
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return ("当前为隔离模式，若使用中转或自定义配置，请加 --include-user-config 重试",
                 "retry with --include-user-config for custom providers")
-    if (ctx.backend in ("pi", "opencode", "agy") and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
+    if (ctx.backend in ("pi", "opencode", "agy", "dsh") and not steps and not ctx.work_started and not ctx.canceled and not ctx.timed_out
             and (ctx.auth_or_connection_error or AUTH_CONNECTION_RE.search(stderr_tail))):
         return f"检查 {ctx.title} 所选模型的提供商认证和连接后再继续", "check provider authentication and connection"
     long_run = ctx.last_progress_at is not None and time.monotonic() - ctx.started_at >= 600
