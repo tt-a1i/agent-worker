@@ -16,13 +16,14 @@ description: >-
 
 1. **No premature timeouts or polling:** Omit `--timeout` by default (set only for an explicit user deadline). Run each worker in its own native background call (never detach batches with `> /dev/null &`, which hides `[start]` and errors); never use shell polling loops, timers (`schedule`), short host notification timeouts (3–8 min), or frequent `manage_task(status)` checks. Report only observable milestones—never guess remaining time or claim a run is "wrapping up."
 2. **One writer per checkout (host included):** Never launch a second writer while another may still be active. Treat `0 steps`, silence, missing `sid`, or a single platform error as **unknown state**, not "no edits made"—confirm exit and inspect `git status --short` before switching writers.
-3. **Standard read-only vs. strict isolation:** Use `--review` for read-only investigations, open discussions, and plan/code reviews. Custom `--review` keeps full tool/network access (`protection=prompt`) while auto-applying review effort (`high`), common safety guardrails (no commits, credentials, or unrequested installs), and read-only repo/live-system rules. Never ask a `--review` worker to write output files itself—pass `-o <path>` so the runner saves its final response instead. Add `--strict-read-only` only when OS/tool-level isolation is explicitly needed (Codex read-only offline sandbox; Pi read-only tools offline; other backends reject it).
+3. **Read-only scope:** Follow the [review and session rules](#review-and-sessions) below. A read-only request remains read-only across delegation, retries and handoffs. If even temporary output is forbidden, inspect directly in the host.
+
 4. **Verify startup parameters:** Omit `-m` unless you have confirmed the exact model ID via `--doctor`, `<cli> models`, or the user. Immediately check the printed `[start]` line (`model`, `effort`, `tier`, `mode`, `protection`) against explicit user requests (e.g., `-e persistent`) before waiting.
 5. **Verify completion beyond exit code:** On exit `0`, read the printed report (`out.md`); on failure, read `failure.md` first. Never equate `exit 0` with business completion—check `git diff`, test evidence, and whether the worker stopped for a decision. Preserve the worker's caveats and uncertainty bounds when summarizing to the user; never inflate a plausible code path into a "100% confirmed root cause."
 
 ## Choose a worker
 
-Delegate when an edit-test loop, independent investigation, or critique resolves uncertainty. Make trivial edits directly in host. Follow priority: **explicit user request → backend availability → task capability & existing context → cost → heterogeneity**. Ask before unrequested expensive settings (`-e ultra`/`-e persistent`, MiniMax `-e xhigh`, long `opus` loops, or accelerated `--tier`).
+Honor explicit delegation. Otherwise delegate when independent investigation or an edit-test loop adds value. Choose by authorization, availability, capability and existing context, then cost and diversity. Ask before replacing a required backend or model, changing to an unapproved provider or account, expanding write access, or increasing cost beyond approval.
 
 | Backend | Normal run | `--review` | Typical role |
 |---|---|---|---|
@@ -73,9 +74,11 @@ python3 "$runner" claude -C "$repo" 'Review the branch against main. Follow impo
 
 Inspect `git status --short` and `git diff HEAD` before accepting the result.
 
-## Read-only `--review` & `--resume` / `--fork`
+## Review and sessions
 
-Use `--review` for read-only investigations, open discussions, plan critiques, and code reviews (`protection=prompt`, full tool/network access). Add `--strict-read-only` only when OS/tool isolation is required (Codex read-only offline sandbox; Pi read-only offline tools; rejects in-repo `-d`/`-o`). Codex native diff targets (`--base`, `--commit`, `--uncommitted`, no prompt) always enforce the read-only sandbox and external output paths.
+- Custom `--review` relies on instructions with normal tool and network access. Use runner `-o` to save reports outside the repo.
+- For enforced isolation add `--strict-read-only` (Codex offline sandbox or Pi offline read-only tools). Other backends reject it. Keep `-d` and `-o` outside the repo.
+- Native Codex diff reviews (`--base`, `--commit`, `--uncommitted`) take no prompt and require sandbox isolation and external output paths.
 
 ```bash
 python3 "$runner" codex -C "$repo" --review 'Review the diff against main. Follow unexpected leads. Explain who is affected and when. Weigh the harm against maintenance and regression risks, including when deferring a fix makes sense.'
@@ -83,10 +86,12 @@ python3 "$runner" codex -C "$repo" --review 'Investigate staging auth_timeout er
 python3 "$runner" codex -C "$repo" --strict-read-only --base "$base"
 ```
 
-**`--review`, `--resume`, and `--fork` are mutually exclusive** (never pass `--review` together with `--resume` or `--fork`). To turn a custom `--review` into writable fixes, omit `--review`, explicitly state in the new prompt that the read-only restriction is lifted, and pass `-m`/`-e` explicitly if you want to keep a non-default model or effort (`--resume` recomputes defaults when omitted). Only reuse a short session when `$d/sid` is confirmed; `--fork` is unsupported on Devin, MiniMax, and Antigravity; use `--ephemeral` for one-off runs where supported (never with `--resume`/`--fork`).
+**Session boundaries:** `--review`, `--resume` and `--fork` are mutually exclusive. For another read-only pass, start a fresh review with the required protections and relevant evidence. Never infer write permission from a finding or a session ID.
+
+Only after fixes are authorized, a short custom review with a confirmed `$d/sid` may resume writable. Omit `--review`, explicitly lift read-only for the approved scope, and repeat any non-default model or effort settings. Native Codex diff reviews cannot resume. See [backend support](references/backends.md) for fork and ephemeral restrictions.
 
 ```bash
-python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Lift the previous read-only restriction. Fix the accepted issue and rerun affected checks. For new findings, weigh user impact against maintenance and regression risk. Flag decisions outside scope.'
+python3 "$runner" codex -C "$repo" -e high --resume "$(cat "$d/sid")" 'Write access is now authorized only for the accepted issue. Fix it and rerun affected checks. For new findings, weigh user impact against maintenance and regression risk. Flag decisions outside scope.'
 ```
 
 After a long run or timeout, inspect the checkout, `result.json`, and `failure.md` first, then start a fresh session with a concise handoff and omit `--timeout`. See [recovery and configuration](references/backends.md#recovery-and-configuration) before retrying.
