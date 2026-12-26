@@ -255,11 +255,11 @@ When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/c
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
+python3 -m compileall -q -f scripts tests
+python3 tests/run_parallel.py
 ```
 
-Tests use temporary mock executables and a temporary SQLite database; no real model is called. CI covers Python 3.10 and 3.13 on Linux, macOS and Windows. The supported minimum of 3.9 is outside the current matrix.
+Separate processes isolate environment variables, standard streams, and working directories. Use `python3 -m unittest discover -s tests -v` for serial debugging. Tests use mock CLIs and temporary SQLite databases without calling real models. CI covers Python 3.10 and 3.13 on Linux, macOS and Windows. The supported minimum of 3.9 is outside the current matrix.
 
 ## Layout
 
@@ -280,6 +280,7 @@ agent-worker/
 │   ├── reporting.py         # Progress, run records and report validation
 │   └── backends/            # Eight adapters, with one shared by Claude and Qoder
 ├── tests/
+│   ├── run_parallel.py      # Parallel unittest runner
 │   └── test_run_worker.py   # End-to-end unit tests
 ├── README.md
 ├── README.en.md

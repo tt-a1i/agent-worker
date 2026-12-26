@@ -254,11 +254,11 @@ MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误�
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
+python3 -m compileall -q -f scripts tests
+python3 tests/run_parallel.py
 ```
 
-测试使用临时 mock 可执行文件与临时 SQLite 数据库，不会调用真实模型。CI 在 Linux、macOS 和 Windows 上分别测试 Python 3.10 和 3.13，最低支持版本 3.9 不在当前矩阵内。
+并行测试通过独立进程隔离环境变量、标准流和工作目录。需要按顺序调试时可用 `python3 -m unittest discover -s tests -v`。测试使用模拟 CLI 和临时 SQLite 数据库，不调用真实模型。CI 在 Linux、macOS 和 Windows 上分别测试 Python 3.10 和 3.13，最低支持版本 3.9 不在当前矩阵内。
 
 ## 目录结构
 
@@ -279,6 +279,7 @@ agent-worker/
 │   ├── reporting.py         # 进度、运行记录与报告验收
 │   └── backends/            # 八个适配模块，Claude 与 Qoder 共用一个
 ├── tests/
+│   ├── run_parallel.py      # 并行运行 unittest 用例
 │   └── test_run_worker.py   # 端到端单元测试
 ├── README.md
 ├── README.en.md
