@@ -122,21 +122,9 @@ class _InProcessMockProc:
         self._w_fd = -1
         if w_fd < 0:
             return
-        if len(data) <= 32768:
-            try:
-                view = memoryview(data)
-                written = 0
-                while written < len(view):
-                    written += os.write(w_fd, view[written:])
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(w_fd)
-                except OSError:
-                    pass
-            return
 
+        # The reader starts only after stdout returns. Even a small write
+        # can fill the pipe and block that same thread.
         def writer() -> None:
             try:
                 view = memoryview(data)
