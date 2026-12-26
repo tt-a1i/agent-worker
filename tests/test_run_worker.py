@@ -122,21 +122,9 @@ class _InProcessMockProc:
         self._w_fd = -1
         if w_fd < 0:
             return
-        if len(data) <= 32768:
-            try:
-                view = memoryview(data)
-                written = 0
-                while written < len(view):
-                    written += os.write(w_fd, view[written:])
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(w_fd)
-                except OSError:
-                    pass
-            return
 
+        # The reader starts only after stdout returns. Even a small write
+        # can fill the pipe and block that same thread.
         def writer() -> None:
             try:
                 view = memoryview(data)
@@ -385,8 +373,9 @@ class WorkerTests(unittest.TestCase):
 
         out_raw = io.BytesIO()
         err_raw = io.BytesIO()
-        stdout_wrap = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", write_through=True)
-        stderr_wrap = io.TextIOWrapper(err_raw, encoding="utf-8", errors="replace", write_through=True)
+        # Match the LF line endings returned by subprocess.run in text mode on Windows.
+        stdout_wrap = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", newline="\n", write_through=True)
+        stderr_wrap = io.TextIOWrapper(err_raw, encoding="utf-8", errors="replace", newline="\n", write_through=True)
         stdin_file = tempfile.TemporaryFile()
         stdin_file.write(stdin_text.encode("utf-8"))
         stdin_file.seek(0)
@@ -2265,7 +2254,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for fragment in (
             "[start] agy gemini-4-neon-high", "[note] 先看核心代码。",
-            "[edit] src/app.py", "[test] running", "test failed (exit=1)",
+            f"[edit] {pathlib.Path('src', 'app.py')}", "[test] running", "test failed (exit=1)",
             "[agent] Test Verifier", "steps=3",
         ):
             self.assertIn(fragment, proc.stdout)
@@ -4325,9 +4314,12 @@ class RunnerUnitTests(unittest.TestCase):
                 patch.object(runtime, "TERM_GRACE", 0.1):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
             grandchild = "import time; time.sleep(12)"
+            # Only stdout should outlive the leader. Inheriting stderr can
+            # keep the temporary log locked during Windows teardown.
             leader = (
                 "import subprocess, sys; "
-                f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], stdout=sys.stdout); "
+                f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], "
+                "stdout=sys.stdout, stderr=subprocess.DEVNULL); "
                 f"sys.stdout.buffer.write({'💬 完成'.encode('utf-8')!r}); sys.stdout.flush()"
             )
             ticks, beats = [], []
@@ -4377,7 +4369,8 @@ class RunnerUnitTests(unittest.TestCase):
     def test_execute_deadline_includes_draining_output_after_leader_exits(self):
         leader = (
             "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout); "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+            "stdout=sys.stdout, stderr=subprocess.DEVNULL); "
             "print('leader done', flush=True)"
         )
         with tempfile.TemporaryDirectory() as temp, \

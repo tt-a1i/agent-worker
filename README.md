@@ -52,7 +52,7 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 
 - **统一入口**：`scripts/run_worker.py <backend> ...`，九个后端共享同一套参数与输出约定。
 - **实时进度**：用 `[note]`、`[thought]`、`[edit]`、`[test]`、`[agent]` 和 `[hb]` 标记说明、推理预览、文件改动、测试、子代理和心跳。
-- **原始日志隔离、宿主上下文精简**：退出码为 0 时只需读取摘要中显示的报告路径；原始事件、stderr、会话 ID、退出码分别落盘便于排障。
+- **隔离原始日志**。退出码为 0 时先读摘要指向的报告，再核对任务结果。原始事件、stderr、会话 ID、退出码分别落盘便于排障。
 - **会话复用**：支持 `--resume` 续跑与 `--fork` 分叉（Devin / MiniMax / AGY 不支持 fork，Kimi 会自动解析分叉后新会话 ID）。
 - **隔离运行（部分后端）**。`codex`、`claude` 和 `qoder` 默认跳过用户全局配置并保留登录态。Codex 检测到自定义 provider 或中转地址时会自动保留用户配置。
 - **进程树清理**：macOS 和 Linux 使用 POSIX 进程组，Windows 必须成功将进程加入 Job Object 才会启动。取消后最多等待 5 秒，收到第二次信号时会立即强制退出。
@@ -80,8 +80,8 @@ git clone https://github.com/tt-a1i/agent-worker.git ~/.claude/skills/agent-work
 ```bash
 git clone https://github.com/tt-a1i/agent-worker.git
 python3 agent-worker/scripts/run_worker.py codex -C /path/to/repo <<'EOF'
-修复 tests/test_parser.py 中的失败用例；先复现，再最小改动修复，并只运行相关测试。
-在最终回复中报告实际执行的验证命令、特殊的工具链或环境路径、未验证项和超出任务范围的改动。运行器会自动保存最终回复，请勿在仓库中创建报告文件。
+旧项目里删掉的标签在第二次保存后又出现了，tests/test_tags.py 可以复现。
+请修复这个问题，保持旧格式可读，说明你怎样验证了修复。先留在本地。
 EOF
 ```
 
@@ -135,25 +135,33 @@ Claude 和 Qoder 通过 `--setting-sources project,local --strict-mcp-config` �
 
 ## 常用命令
 
-### 执行任务
+### 如何委派
+
+[主入口](SKILL.md) 说明了如何选择运行方式。按任务需要查阅[探索与诊断](references/explore.md)、[审查与取舍](references/review.md)、[实现与续跑](references/implement.md)或[后端参数](references/backends.md)。这些说明供主 Agent 判断，运行器不会把整套指南追加到提示词里。
+
+征求独立意见时，保留用户原本的问题，提供 Worker 无法自行获知的背景。分清哪些要求已经确定，哪些选择仍然开放。
 
 ```bash
-python3 scripts/run_worker.py claude -C "$repo" -m opus -e medium <<'EOF'
-<目标、已知复现步骤/错误/路径、验证期望、提交停止点>
+python3 scripts/run_worker.py claude -C "$repo" --review <<'EOF'
+我们在考虑给历史存档加索引。方案在 docs/plan.md，实际查询记录在 examples/queries.csv。
+结合现有项目，你觉得值得做吗？我们尤其关心迁移对老用户的影响。
 EOF
 ```
 
-### 审查并就地修复（Review-and-Fix）
+### 审查并就地修复
 
-主 Agent 在委派代码审查或修复时，根据任务把相关判断原则直接写进 Worker 提示词。运行器不自动追加这些原则。
+只有用户已授权修改时，才用普通可写模式做审查和修复。对同一工作区，同时只能有一个写入者，包括主 Agent。
 
-单分支实现完成后，默认交给不同后端的常规主力模型（`-e medium` 即可；架构大改、高风险核心改动或发版前终审再升级旗舰模型与 `-e high`），在普通可写模式下运行。
+```bash
+python3 scripts/run_worker.py claude -C "$repo" <<'EOF'
+请对照 main 审查这次保存草稿的改动。结合用户实际会遇到的损失、长期维护成本和回归风险，
+在本地修复值得处理的问题，验证受影响的行为，说明还存在哪些风险。
+EOF
+```
 
-鼓励追查意外发现，先弄清触发条件、受影响的用户和违反的约定。测试能复现某种行为，还要核对测试要求的结果是否有依据。
+只读审查结束后，由主 Agent 判断哪些发现成立、哪些值得修、哪些会阻塞合并。罕见的数据丢失值得追查。为极少见的排版差异维护一套新引擎，可能得不偿失。
 
-决定是否动手时，权衡实际影响、实现复杂度、长期维护成本和回归风险。极少发生的数据丢失也值得优先处理。若只为兼容罕见且影响很小的输入就要维护一套新解析器，可以保留现状，说明取舍。涉及扩大产品支持范围时，先提出决策点，遵守原有写入权限。
-
-修复后用默认工具链运行受影响的检查并复核差异，多版本和跨平台矩阵留给 CI。如果新证据指向更广泛的问题，继续追查。必要检查通过、没有遗留阻塞项，且再审一轮很难改变交付判断时，即使还有建议也可以结束。说明剩余风险和未验证项。
+修复后核对差异和必要检查。再开一轮前，想清楚剩下的风险，以及新的证据会怎样改变决定。如果只剩低价值建议，就说明取舍和未验证项，结束审查。
 
 ### 只读调查与评审
 
@@ -185,18 +193,14 @@ EOF
 
 OpenCode 的 `--review`、`--resume` 和 `--fork` 三选一。续跑和分叉显式选择 `build`，以便从 `plan` 评审继续执行修改。分叉后的 `sid` 来自新会话发出的 `sessionID`。普通新建任务沿用 OpenCode 配置中的默认代理。若 ID 格式有效但会话不存在，OpenCode 会在续跑时新建空会话，分叉时则报错。
 
-方案评审结束，或多模型并行审查后选定了一份结论，如果该轮输出目录中已有 `sid`，且上下文仍然精简，可以用同一后端在同一工作区直接续跑，减少重复读代码。续跑时省略 `--review`，并在新提示词中明确解除上轮只读限制。Codex 自定义评审会保留工具读取记录。Codex 原生 diff 评审在独立审查线程中运行，续跑的主会话可复用其结论。
+`--resume` 和 `--fork` 都会进入可写模式。继续只读调查时，另开同等保护的评审。分叉会话不会创建独立工作区。
+
+获准修复后，若原会话上下文仍然有用、已有可复用的 `sid`，可以沿用同一后端。先确认旧进程已经退出，检查当前差异，保留其他人的改动。重传用户指定的非默认模型、推理力度和服务档位。Codex 原生 diff 评审可能记录主会话 ID，续跑时请说明已采纳的发现。
 
 ```bash
-# 将 $d 设为被采纳的 Qoder 评审的输出目录，本次省略 -d 以生成新的日志。
+# $d 指向先前的 Qoder 评审目录。本次省略 -d，为新日志另建目录。
 python3 scripts/run_worker.py qoder -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
-解除上轮只读限制，转为可写修复。请就地修复以下已采纳的问题，并运行受影响的验证。
-<列出已采纳的问题，以及评审后改动过的文件>
-EOF
-
-# 分叉出另一条路线（后端需与取得 sid 的后端一致）
-python3 scripts/run_worker.py qoder -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
-尝试另一种实现方案……
+这次已获准修改本地代码。请修复上次发现的已删除标签重新出现的问题，验证第二次保存的结果和旧项目兼容性。
 EOF
 ```
 
@@ -250,11 +254,11 @@ MiniMax 仅在新任务启动时以 `4` 退出、明确出现 SQLite 锁错误�
 ## 测试
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
+python3 -m compileall -q -f scripts tests
+python3 tests/run_parallel.py
 ```
 
-测试使用临时 mock 可执行文件与临时 SQLite 数据库，不会调用真实模型。CI 在 Linux、macOS 和 Windows 上分别测试 Python 3.10 和 3.13，最低支持版本 3.9 不在当前矩阵内。
+并行测试通过独立进程隔离环境变量、标准流和工作目录。需要按顺序调试时可用 `python3 -m unittest discover -s tests -v`。测试使用模拟 CLI 和临时 SQLite 数据库，不调用真实模型。CI 在 Linux、macOS 和 Windows 上分别测试 Python 3.10 和 3.13，最低支持版本 3.9 不在当前矩阵内。
 
 ## 目录结构
 
@@ -262,6 +266,9 @@ python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
 agent-worker/
 ├── SKILL.md                 # 技能说明（供主机 Agent 阅读）
 ├── references/
+│   ├── explore.md           # 开放探索与故障诊断
+│   ├── review.md            # 审查、修复取舍与结束条件
+│   ├── implement.md         # 实现、续跑和验证
 │   └── backends.md          # 后端参数、会话与恢复细节
 ├── assets/
 │   └── cover.png            # README 封面（来自 LiuShengyu-Tech/chatgpt-desktop-mcp，MIT）
@@ -272,6 +279,7 @@ agent-worker/
 │   ├── reporting.py         # 进度、运行记录与报告验收
 │   └── backends/            # 八个适配模块，Claude 与 Qoder 共用一个
 ├── tests/
+│   ├── run_parallel.py      # 并行运行 unittest 用例
 │   └── test_run_worker.py   # 端到端单元测试
 ├── README.md
 ├── README.en.md

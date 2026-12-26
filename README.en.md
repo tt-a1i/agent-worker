@@ -52,7 +52,7 @@ Each event uses one line with an ASCII tag. Notes follow the prompt language. Th
 
 - **Unified entrypoint**: `scripts/run_worker.py <backend> ...` with shared flags and output conventions across all nine backends.
 - **Live progress**: Track notes, reasoning previews, edits, tests, subagents and heartbeats via `[note]`, `[thought]`, `[edit]`, `[test]`, `[agent]` and `[hb]`.
-- **Isolated raw logs and concise host context**. On exit 0, read only the report path printed in the summary. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
+- **Isolated raw logs and concise host context**. On exit 0, read the report at the printed path and verify the outcome. The runner saves raw events, stderr, the session ID, and the exit code separately for debugging.
 - **Session reuse**: `--resume` continues a session and `--fork` branches one (Devin, MiniMax, and Antigravity do not support fork; Kimi resolves the forked session ID automatically).
 - **Isolated runtime (partial)**. Codex, Claude, and Qoder skip global user configuration by default and preserve login state. Codex automatically keeps user configuration when it detects a custom provider or relay URL.
 - **Process-tree cleanup** uses POSIX process groups on macOS and Linux and requires a Job Object on Windows. Cancellation can escalate after a five-second grace period or on a second signal.
@@ -80,8 +80,8 @@ Each event uses one line with an ASCII tag. Notes follow the prompt language. Th
 ```bash
 git clone https://github.com/tt-a1i/agent-worker.git
 python3 agent-worker/scripts/run_worker.py codex -C /path/to/repo <<'EOF'
-Fix the failing case in tests/test_parser.py: reproduce first, then make the minimal fix and run only the affected tests.
-In your final response, report the exact verification commands you ran, any non-obvious toolchain or environment paths, anything left unverified, and any out-of-scope edits. The runner saves your final response automatically. Do not create report files in the repo.
+Deleted tags return on the second save in older projects. See tests/test_tags.py.
+Fix the problem, keep the old format readable, and show how you verified the fix. Keep edits local.
 EOF
 ```
 
@@ -135,25 +135,33 @@ Claude and Qoder use `--setting-sources project,local --strict-mcp-config` to ke
 
 ## Common commands
 
-### Execute a task
+### Briefing a worker
+
+The [entry point](SKILL.md) covers the shared workflow. Consult [exploration and diagnosis](references/explore.md), [review and triage](references/review.md), [implementation and follow-up](references/implement.md), or [backend options](references/backends.md) as needed. These guides inform the host's judgment. The runner does not append them to worker prompts.
+
+For an independent opinion, preserve the user's question and add context the worker cannot infer. Keep settled requirements distinct from open choices.
 
 ```bash
-python3 scripts/run_worker.py claude -C "$repo" -m opus -e medium <<'EOF'
-<goal, known repro/errors/paths, verification expectations, and git stopping point>
+python3 scripts/run_worker.py claude -C "$repo" --review <<'EOF'
+We're considering an index for archived records. See docs/plan.md and examples/queries.csv.
+Given this project, is it worth doing? How would the migration affect existing users?
 EOF
 ```
 
-### Review-and-Fix
+### Review and fix
 
-For code reviews and fixes, the host agent writes the relevant judgment principles directly into the worker prompt. The runner does not append them.
+Use a normal writable run for combined review and repair only when edits are authorized. Allow one writer per checkout, including the host.
 
-After single-branch implementation, hand the branch to a different backend using its standard model at `-e medium` (save flagship models and `-e high` for architecture, high-risk, or pre-release changes) in normal writable mode.
+```bash
+python3 scripts/run_worker.py claude -C "$repo" <<'EOF'
+Review the draft-saving changes against main. Weigh user harm against ongoing maintenance
+and regression risk. Fix worthwhile defects locally, verify affected behavior, and explain any remaining risks.
+EOF
+```
 
-Follow unexpected leads. Check how the behavior is triggered, who is affected, and which requirement or invariant applies. When a test reproduces the behavior, verify the basis for its expectation.
+After a read-only review, the host decides which findings are valid, which merit a fix, and which should block merging. Rare data loss warrants investigation. A new layout engine to eliminate a rare visual difference may cost more than it saves.
 
-Weigh user impact against implementation complexity, ongoing maintenance, and regression risk. Rare data loss may deserve urgent action. Maintaining a new parser to cover a rare input with little impact may justify leaving the code unchanged. Explain the trade-off, surface decisions about expanding support, and respect existing write permissions.
-
-After fixes, run affected checks on the default toolchain and inspect the diff. Leave multi-version and cross-platform matrices to CI. Continue if new evidence suggests a broader problem. Stop when required checks pass, no blockers remain, and another pass is unlikely to change the decision, even if suggestions remain. Report residual risks and verification gaps.
+Verify the diff and required checks. Before another pass, consider the remaining risk and how new evidence could change the decision. If only low-value suggestions remain, explain the trade-offs and verification gaps and finish.
 
 ### Read-only investigation and review
 
@@ -185,18 +193,15 @@ EOF
 
 OpenCode selects `build` for `--resume <sid>` and `--fork <sid>` so a session can make changes after a `plan` review. The runner accepts only one of `--review`, `--resume`, and `--fork`. A fork records the `sessionID` emitted by the new session. New write tasks use OpenCode's configured default agent. If a valid session ID does not exist, OpenCode starts an empty session on resume and returns an error on fork.
 
-After plan review or parallel reviews, you can continue the session whose findings you accepted. If its output directory contains `sid` and the context is still lean, use the same backend and checkout to reduce repeated code reads. Omit `--review` and explicitly lift the earlier restriction in the new prompt. A custom Codex review keeps tool reads in that session. Native Codex diff review uses a separate reviewer and returns its findings to the parent session.
+Both `--resume` and `--fork` are writable. Start a fresh review with the same protection for further read-only work. Forking a session does not create a separate checkout.
+
+Once edits are authorized, reuse a relevant session with a confirmed `sid` on the same backend. Check that the previous writer exited and inspect the current diff. Preserve unrelated work. Repeat requested non-default model, effort and tier settings. A native Codex diff review may record a parent session ID. Pass the accepted findings explicitly when continuing.
 
 ```bash
-# Set $d to the chosen Qoder review's output directory. Omit -d for fresh logs.
+# Set $d to the previous Qoder review directory. Omit -d for fresh logs.
 python3 scripts/run_worker.py qoder -C "$repo" --resume "$(cat "$d/sid")" <<'EOF'
-The previous read-only restriction is lifted. Fix the accepted findings in place and run the affected checks.
-<accepted findings and any files changed since the review>
-EOF
-
-# Branch a second approach (use the same backend that produced the sid)
-python3 scripts/run_worker.py qoder -C "$repo" --fork "$(cat "$d/sid")" <<'EOF'
-Try an alternative implementation...
+Local edits are now authorized for the tag restoration issue you found.
+Fix it and verify both the second save and compatibility with older projects.
 EOF
 ```
 
@@ -250,11 +255,11 @@ When the configuration mode is unset for Codex, the runner checks `$CODEX_HOME/c
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
-python3 -m py_compile scripts/*.py scripts/backends/*.py tests/*.py
+python3 -m compileall -q -f scripts tests
+python3 tests/run_parallel.py
 ```
 
-Tests use temporary mock executables and a temporary SQLite database; no real model is called. CI covers Python 3.10 and 3.13 on Linux, macOS and Windows. The supported minimum of 3.9 is outside the current matrix.
+Separate processes isolate environment variables, standard streams, and working directories. Use `python3 -m unittest discover -s tests -v` for serial debugging. Tests use mock CLIs and temporary SQLite databases without calling real models. CI covers Python 3.10 and 3.13 on Linux, macOS and Windows. The supported minimum of 3.9 is outside the current matrix.
 
 ## Layout
 
@@ -262,6 +267,9 @@ Tests use temporary mock executables and a temporary SQLite database; no real mo
 agent-worker/
 ├── SKILL.md                 # Skill instructions for host agents
 ├── references/
+│   ├── explore.md           # Open questions and diagnosis
+│   ├── review.md            # Triage, repair decisions and when to stop
+│   ├── implement.md         # Implementation, follow-up and verification
 │   └── backends.md          # Backend options, sessions and recovery
 ├── assets/
 │   └── cover.png            # README cover (from LiuShengyu-Tech/chatgpt-desktop-mcp, MIT)
@@ -272,6 +280,7 @@ agent-worker/
 │   ├── reporting.py         # Progress, run records and report validation
 │   └── backends/            # Eight adapters, with one shared by Claude and Qoder
 ├── tests/
+│   ├── run_parallel.py      # Parallel unittest runner
 │   └── test_run_worker.py   # End-to-end unit tests
 ├── README.md
 ├── README.en.md
