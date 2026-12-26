@@ -4314,9 +4314,12 @@ class RunnerUnitTests(unittest.TestCase):
                 patch.object(runtime, "TERM_GRACE", 0.1):
             ctx = SimpleNamespace(stderr_file=pathlib.Path(temp) / "stderr.log", canceled=False)
             grandchild = "import time; time.sleep(12)"
+            # Only stdout should outlive the leader. Inheriting stderr can
+            # keep the temporary log locked during Windows teardown.
             leader = (
                 "import subprocess, sys; "
-                f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], stdout=sys.stdout); "
+                f"subprocess.Popen([sys.executable, '-c', {grandchild!r}], "
+                "stdout=sys.stdout, stderr=subprocess.DEVNULL); "
                 f"sys.stdout.buffer.write({'💬 完成'.encode('utf-8')!r}); sys.stdout.flush()"
             )
             ticks, beats = [], []
@@ -4366,7 +4369,8 @@ class RunnerUnitTests(unittest.TestCase):
     def test_execute_deadline_includes_draining_output_after_leader_exits(self):
         leader = (
             "import subprocess, sys; "
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], stdout=sys.stdout); "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+            "stdout=sys.stdout, stderr=subprocess.DEVNULL); "
             "print('leader done', flush=True)"
         )
         with tempfile.TemporaryDirectory() as temp, \
