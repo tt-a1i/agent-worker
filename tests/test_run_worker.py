@@ -373,8 +373,9 @@ class WorkerTests(unittest.TestCase):
 
         out_raw = io.BytesIO()
         err_raw = io.BytesIO()
-        stdout_wrap = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", write_through=True)
-        stderr_wrap = io.TextIOWrapper(err_raw, encoding="utf-8", errors="replace", write_through=True)
+        # Match the LF line endings returned by subprocess.run in text mode on Windows.
+        stdout_wrap = io.TextIOWrapper(out_raw, encoding="utf-8", errors="replace", newline="\n", write_through=True)
+        stderr_wrap = io.TextIOWrapper(err_raw, encoding="utf-8", errors="replace", newline="\n", write_through=True)
         stdin_file = tempfile.TemporaryFile()
         stdin_file.write(stdin_text.encode("utf-8"))
         stdin_file.seek(0)
@@ -2253,7 +2254,7 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         for fragment in (
             "[start] agy gemini-4-neon-high", "[note] 先看核心代码。",
-            "[edit] src/app.py", "[test] running", "test failed (exit=1)",
+            f"[edit] {pathlib.Path('src', 'app.py')}", "[test] running", "test failed (exit=1)",
             "[agent] Test Verifier", "steps=3",
         ):
             self.assertIn(fragment, proc.stdout)
