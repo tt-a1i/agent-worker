@@ -17,8 +17,10 @@ automatically need another review.
 
 Start with the user's question or desired outcome. Add context the worker
 would otherwise miss, such as a decision already made, a reliable reproduction,
-or a limit on what may change. Point to accessible sources. Keep secrets out
-of prompts.
+or a limit on what may change. Point to accessible sources.
+
+By default, write the brief in the user's language and ask for the report
+in that language. Preserve commands, paths, and raw errors. Redact secrets.
 
 **Could the worker disagree with you or find a better approach and still
 satisfy the user?** Keep real requirements. Drop constraints that only reflect
@@ -30,7 +32,7 @@ whole guides into the prompt.
 - [Exploration and diagnosis](references/explore.md) when the direction or cause is open.
 - [Review and triage](references/review.md) to weigh user harm against the lifetime cost of a fix and decide when to stop.
 - [Implementation and follow-up](references/implement.md) for agreed changes, verification, and continuing a session.
-- [Backend reference](references/backends.md) for CLI options, configuration, and recovery.
+- Check [backend options and recovery](references/backends.md) when comparing workers, overriding defaults, or using `--fork` or `--ephemeral`.
 
 For independent opinions, use fresh sessions. Form your own view before
 reading the other assessments when the user asks you to compare judgments.
@@ -54,7 +56,7 @@ disagreements by checking the disputed evidence. Report remaining uncertainty.
 ## Run and verify
 
 Set `runner` to this skill's `scripts/run_worker.py` and `repo` to the checkout.
-Use `--doctor [backend]` to check availability. Honor requested settings.
+Use `--doctor [backend]` if availability is uncertain. Honor requested settings.
 Prefer defaults and confirm model IDs before using `-m`. Get approval before
 replacing a required backend or model, changing to an unapproved provider
 or account, or exceeding authorized cost or access.
@@ -66,11 +68,14 @@ What is your judgment after looking at the project?
 TASK
 ```
 
-Use one observable background call per worker. Check the model, effort,
-tier, mode, and protection shown in `[start]` before waiting.
-Omit `--timeout` unless requested.
-Wait for completion without polling or detached shell batches. Report
-observed milestones only.
+Omit `-d` for a fresh run directory. Reusing one removes the old `sid` and
+`result.json`. Use `-o` for a specific report path. Standard output carries progress.
+
+Use one native background call per worker. Avoid `> /dev/null &`, which hides
+startup and progress. Check the model, effort, tier, mode, and protection
+shown in `[start]`. Omit `--timeout` unless requested. Wait for completion
+without polling or short notification timers. Report observed milestones
+and avoid guessing how much time remains.
 
 Read the report at the printed path (normally `out.md`). Check the outcome against
 the request, including the diff and test evidence for edits. Exit zero can
