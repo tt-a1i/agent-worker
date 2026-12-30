@@ -25,6 +25,8 @@ cannot make that decision.
   implementation, ongoing maintenance, risk of regressions, and cost of delay.
   Respect explicit acceptance criteria. Consider a cheaper remedy before
   rejecting a valuable fix because the suggested design is expensive.
+  Prefer eliminating a rare case (constrain input, refuse the state, or drop
+  the option) over adding branches and tests to support it.
 
 A preview wrapping onto one extra line at an unusual width may be fine if
 all content is accessible and fixing it requires a custom layout engine.
@@ -58,8 +60,16 @@ After repairs, verify the diff, required checks, and plausible regressions
 in affected behavior. Say which revision you verified. A passing local
 repair may still be absent from the branch under review.
 
-Before adding another review, ask **what unresolved risk could
-change our decision, and what would this pass establish?** Follow material
-new evidence. If only low-value suggestions remain, finish and report any
-verification gaps. Minor observations need no automatic ticket. Revisit an
-accepted trade-off only if evidence, scope, or requirements change.
+- **Stop patching a recurring mechanism:** If the same mechanism draws new
+  material findings in two consecutive rounds, stop adding special-case
+  patches. Simplify or drop the edge case, invert the rule into a smaller
+  allow-condition that removes machinery, or escalate to the user to cut or
+  gate it.
+- **Spot narrowing rounds and accept residual risk:** Before adding another
+  review, ask **what unresolved risk could change our decision, and what
+  would this pass establish?** When later rounds require tighter interleaving
+  or contrived sequences, they are finding what code theoretically permits
+  rather than what users hit. Explicitly accepting a small residual risk is a
+  legitimate outcome—if only low-value suggestions remain, finish and report
+  any verification gaps. Minor observations need no automatic ticket. Revisit
+  an accepted trade-off only if evidence, scope, or requirements change.
